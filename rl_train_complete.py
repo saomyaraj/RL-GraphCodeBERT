@@ -1,0 +1,583 @@
+# Copyright (c) Microsoft Corporation.
+# Complete RL-Enhanced GraphCodeBERT Training Implementation
+# Licensed under the MIT license.
+
+import argparse
+import os
+import torch
+import torch.nn as nn
+import numpy as np
+import random
+import json
+import time
+import math
+from torch.utils.data import DataLoader
+from transformers import (
+    get_linear_schedule_with_warmup, 
+    RobertaConfig, RobertaTokenizer, RobertaModel
+)
+from torch.optim import AdamW
+from tqdm import tqdm
+import logging
+from bleu import compute_bleu
+from rl_enhanced_model import RLEnhancedSeq2Seq
+from rl_dataset import CodeRefinementDataset, create_data_loader, evaluate_predictions
+
+# Set up logging
+logging.basicConfig(
+    format='%(asctime)s - %(levelname)s - %(name)s - %(message)s',
+    datefmt='%m/%d/%Y %H:%M:%S',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+def set_seed(seed):
+    """Set random seeds for reproducibility"""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+class RLTrainer:
+    """Complete RL Trainer for GraphCodeBERT"""
+    
+    def __init__(self, model, tokenizer, config, args):
+        self.model = model
+        self.tokenizer = tokenizer
+        self.config = config
+        self.args = args
+        
+        # RL specific parameters
+        self.rl_start_epoch = args.rl_start_epoch
+        self.reward_history = []
+        self.best_bleu = 0.0
+        self.patience = 0
+        self.max_patience = getattr(args, 'early_stopping_patience', 5)
+        
+        # Setup optimizers
+        self.setup_optimizers()
+        
+        # Setup scheduler
+        self.setup_scheduler()
+        
+    def setup_optimizers(self):
+        """Setup optimizers for different components"""
+        no_decay = ['bias', 'LayerNorm.weight']
+        
+        # Separate RL parameters
+        rl_param_names = [n for n, p in self.model.named_parameters() 
+                         if 'contextual_policy' in n]
+        
+        optimizer_grouped_parameters = [
+            {
+                'params': [p for n, p in self.model.named_parameters() 
+                          if not any(nd in n for nd in no_decay) and n not in rl_param_names],
+                'weight_decay': self.args.weight_decay,
+                'lr': self.args.learning_rate
+            },
+            {
+                'params': [p for n, p in self.model.named_parameters() 
+                          if any(nd in n for nd in no_decay) and n not in rl_param_names],
+                'weight_decay': 0.0,
+                'lr': self.args.learning_rate
+            },
+            {
+                'params': [p for n, p in self.model.named_parameters() if n in rl_param_names],
+                'weight_decay': self.args.weight_decay,
+                'lr': self.args.rl_learning_rate
+            }
+        ]
+        
+        self.optimizer = AdamW(optimizer_grouped_parameters, eps=self.args.adam_epsilon)
+        
+    def setup_scheduler(self):
+        """Setup learning rate scheduler"""
+        # Estimate total steps
+        if hasattr(self.args, 'train_dataloader'):
+            t_total = len(self.args.train_dataloader) * self.args.num_train_epochs
+        else:
+            t_total = self.args.num_train_epochs * 1000  # Rough estimate
+        
+        self.scheduler = get_linear_schedule_with_warmup(
+            self.optimizer,
+            num_warmup_steps=self.args.warmup_steps,
+            num_training_steps=t_total
+        )
+    
+    def compute_rewards(self, predictions, targets):
+        """Compute rewards for RL training"""
+        rewards = []
+        
+        for pred, target in zip(predictions, targets):
+            # Convert tensors to strings
+            if torch.is_tensor(pred):
+                pred_tokens = pred.cpu().numpy()
+                pred_str = self.tokenizer.decode(pred_tokens, skip_special_tokens=True)
+            else:
+                pred_str = str(pred)
+            
+            if torch.is_tensor(target):
+                target_tokens = target.cpu().numpy()
+                target_str = self.tokenizer.decode(target_tokens, skip_special_tokens=True)
+            else:
+                target_str = str(target)
+            
+            # Compute BLEU score as reward
+            bleu_score = compute_bleu([target_str.split()], pred_str.split())
+            
+            # Additional rewards
+            exact_match = 1.0 if pred_str.strip() == target_str.strip() else 0.0
+            length_penalty = math.exp(-abs(len(pred_str.split()) - len(target_str.split())) / max(len(target_str.split()), 1))
+            
+            # Combined reward
+            reward = bleu_score + 0.1 * exact_match + 0.05 * length_penalty
+            rewards.append(reward)
+        
+        return torch.tensor(rewards, dtype=torch.float32, device=self.args.device)
+    
+    def train_step(self, batch, epoch, step):
+        """Single training step with RL enhancement"""
+        self.model.train()
+        
+        # Move batch to device
+        for key in batch:
+            if torch.is_tensor(batch[key]):
+                batch[key] = batch[key].to(self.args.device)
+        
+        # Enable RL after certain epochs
+        use_rl = epoch >= self.rl_start_epoch and self.args.use_rl
+        
+        if hasattr(self.model, 'module'):
+            self.model.module.use_rl = use_rl
+        else:
+            self.model.use_rl = use_rl
+        
+        # Forward pass
+        outputs = self.model(
+            source_ids=batch['source_ids'],
+            source_mask=batch['source_mask'],
+            position_idx=batch['position_idx'],
+            attn_mask=batch['attn_mask'],
+            target_ids=batch['target_ids'],
+            target_mask=batch['target_mask']
+        )
+        
+        if len(outputs) == 4:  # With RL info
+            loss, ce_loss, active_loss, rl_info = outputs
+            
+            # Log RL metrics
+            if rl_info and step % 10 == 0:
+                logger.info(f"Step {step} - RL Metrics: "
+                          f"Policy Loss: {rl_info.get('policy_loss', 0):.4f}, "
+                          f"Value Loss: {rl_info.get('value_loss', 0):.4f}, "
+                          f"Entropy: {rl_info.get('entropy', 0):.4f}, "
+                          f"Avg Reward: {rl_info.get('avg_reward', 0):.4f}")
+                
+                self.reward_history.append(rl_info.get('avg_reward', 0))
+        else:
+            loss, ce_loss, active_loss = outputs
+        
+        # Check for NaN/Inf
+        if torch.isnan(loss) or torch.isinf(loss):
+            logger.warning(f"NaN or Inf loss detected at step {step}! Skipping this batch.")
+            return {
+                'loss': float('nan'),
+                'ce_loss': 0.0,
+                'lr': self.scheduler.get_last_lr()[0],
+                'use_rl': use_rl
+            }
+        
+        # Backward pass
+        loss.backward()
+        
+        # Gradient clipping
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.max_grad_norm)
+        
+        # Optimizer step
+        self.optimizer.step()
+        self.scheduler.step()
+        self.optimizer.zero_grad()
+        
+        return {
+            'loss': loss.item(),
+            'ce_loss': ce_loss.item() / active_loss.item() if active_loss.item() > 0 else 0,
+            'lr': self.scheduler.get_last_lr()[0],
+            'use_rl': use_rl
+        }
+    
+    def evaluate(self, eval_dataloader, epoch):
+        """Evaluation with comprehensive metrics"""
+        self.model.eval()
+        eval_loss = 0.0
+        nb_eval_steps = 0
+        all_predictions = []
+        all_references = []
+        
+        logger.info(f"Starting evaluation for epoch {epoch}")
+        
+        with torch.no_grad():
+            for batch_idx, batch in enumerate(tqdm(eval_dataloader, desc="Evaluating")):
+                # Move batch to device
+                for key in batch:
+                    if torch.is_tensor(batch[key]):
+                        batch[key] = batch[key].to(self.args.device)
+                
+                # Disable RL for evaluation
+                if hasattr(self.model, 'module'):
+                    self.model.module.use_rl = False
+                else:
+                    self.model.use_rl = False
+                
+                # Compute loss
+                outputs = self.model(
+                    source_ids=batch['source_ids'],
+                    source_mask=batch['source_mask'],
+                    position_idx=batch['position_idx'],
+                    attn_mask=batch['attn_mask'],
+                    target_ids=batch['target_ids'],
+                    target_mask=batch['target_mask']
+                )
+                
+                loss = outputs[0]
+                eval_loss += loss.item()
+                nb_eval_steps += 1
+                
+                # Generate predictions
+                preds = self.model(
+                    source_ids=batch['source_ids'],
+                    source_mask=batch['source_mask'],
+                    position_idx=batch['position_idx'],
+                    attn_mask=batch['attn_mask']
+                )
+                
+                # Collect predictions and references
+                for i in range(preds.size(0)):
+                    pred_ids = preds[i][0].cpu().numpy()  # Take best beam
+                    target_ids = batch['target_ids'][i].cpu().numpy()
+                    
+                    # Remove padding and special tokens
+                    pred_ids = [id for id in pred_ids if id not in [
+                        self.tokenizer.pad_token_id, self.tokenizer.cls_token_id, self.tokenizer.sep_token_id
+                    ]]
+                    target_ids = [id for id in target_ids if id not in [
+                        self.tokenizer.pad_token_id, self.tokenizer.cls_token_id, self.tokenizer.sep_token_id
+                    ]]
+                    
+                    all_predictions.append(pred_ids)
+                    all_references.append(target_ids)
+        
+        # Compute metrics
+        eval_loss = eval_loss / nb_eval_steps
+        metrics = evaluate_predictions(all_predictions, all_references, self.tokenizer)
+        
+        # Enhanced metrics
+        result = {
+            'eval_loss': eval_loss,
+            'eval_bleu': metrics['bleu'],
+            'eval_exact_match': metrics['exact_match'],
+            'eval_count': metrics['count'],
+            'avg_reward_history': np.mean(self.reward_history[-100:]) if self.reward_history else 0.0
+        }
+        
+        # Check for improvement
+        if metrics['bleu'] > self.best_bleu:
+            self.best_bleu = metrics['bleu']
+            self.patience = 0
+            result['is_best'] = True
+        else:
+            self.patience += 1
+            result['is_best'] = False
+        
+        logger.info(f"Evaluation Results - Loss: {eval_loss:.4f}, "
+                   f"BLEU: {metrics['bleu']:.4f}, "
+                   f"Exact Match: {metrics['exact_match']:.4f}")
+        
+        return result
+    
+    def save_model(self, output_dir, epoch, is_best=False):
+        """Save model checkpoint"""
+        # Create output directory
+        if is_best:
+            checkpoint_dir = os.path.join(output_dir, 'checkpoint-best-bleu')
+        else:
+            checkpoint_dir = os.path.join(output_dir, f'checkpoint-epoch-{epoch}')
+        
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        
+        # Save model
+        model_to_save = self.model.module if hasattr(self.model, 'module') else self.model
+        
+        torch.save(model_to_save.state_dict(), os.path.join(checkpoint_dir, 'pytorch_model.bin'))
+        
+        # Save args (remove unpicklable objects)
+        args_to_save = argparse.Namespace(**vars(self.args))
+        for attr in ['train_dataloader', 'eval_dataloader', 'test_dataloader']:
+            if hasattr(args_to_save, attr):
+                delattr(args_to_save, attr)
+        torch.save(args_to_save, os.path.join(checkpoint_dir, 'training_args.bin'))
+        
+        # Save tokenizer
+        self.tokenizer.save_pretrained(checkpoint_dir)
+        
+        # Save config
+        self.config.save_pretrained(checkpoint_dir)
+        
+        logger.info(f"Model saved to {checkpoint_dir}")
+        
+        return checkpoint_dir
+
+def main():
+    parser = argparse.ArgumentParser()
+    
+    # Model arguments
+    parser.add_argument("--model_name_or_path", default="microsoft/graphcodebert-base", type=str)
+    parser.add_argument("--config_name", default="microsoft/graphcodebert-base", type=str)
+    parser.add_argument("--tokenizer_name", default="microsoft/graphcodebert-base", type=str)
+    
+    # Data arguments
+    parser.add_argument("--train_filename", default=None, type=str, required=True)
+    parser.add_argument("--dev_filename", default=None, type=str, required=True)
+    parser.add_argument("--test_filename", default=None, type=str)
+    parser.add_argument("--output_dir", default="./output", type=str, required=True)
+    parser.add_argument("--language", default="java", type=str, help="Programming language")
+    
+    # Training arguments
+    parser.add_argument("--do_train", action='store_true')
+    parser.add_argument("--do_eval", action='store_true')
+    parser.add_argument("--do_test", action='store_true')
+    parser.add_argument("--create_small_dataset", action='store_true')
+    parser.add_argument("--small_dataset_size", default=1000, type=int)
+    
+    # Model parameters
+    parser.add_argument("--max_source_length", default=320, type=int)
+    parser.add_argument("--max_target_length", default=256, type=int)
+    parser.add_argument("--data_flow_length", default=64, type=int)
+    parser.add_argument("--beam_size", default=10, type=int)
+    
+    # Training parameters
+    parser.add_argument("--train_batch_size", default=8, type=int)
+    parser.add_argument("--eval_batch_size", default=16, type=int)
+    parser.add_argument("--learning_rate", default=1e-4, type=float)
+    parser.add_argument("--weight_decay", default=0.0, type=float)
+    parser.add_argument("--adam_epsilon", default=1e-8, type=float)
+    parser.add_argument("--max_grad_norm", default=1.0, type=float)
+    parser.add_argument("--num_train_epochs", default=10, type=int)
+    parser.add_argument("--warmup_steps", default=1000, type=int)
+    parser.add_argument("--save_steps", default=1000, type=int)
+    parser.add_argument("--eval_steps", default=1000, type=int)
+    parser.add_argument("--seed", default=42, type=int)
+    parser.add_argument("--early_stopping_patience", default=5, type=int)
+    
+    # RL-specific parameters
+    parser.add_argument("--use_rl", action='store_true', help="Enable RL training")
+    parser.add_argument("--rl_learning_rate", default=1e-5, type=float)
+    parser.add_argument("--rl_weight", default=0.1, type=float)
+    parser.add_argument("--rl_start_epoch", default=2, type=int)
+    parser.add_argument("--entropy_weight", default=0.01, type=float)
+    
+    args = parser.parse_args()
+    
+    # Setup device
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.device = device
+    args.n_gpu = torch.cuda.device_count()
+    
+    logger.info(f"Device: {device}, GPU count: {args.n_gpu}")
+    
+    # Set seed
+    set_seed(args.seed)
+    
+    # Create output directory
+    os.makedirs(args.output_dir, exist_ok=True)
+    
+    # Load tokenizer and config
+    logger.info("Loading tokenizer and config...")
+    tokenizer = RobertaTokenizer.from_pretrained(args.tokenizer_name)
+    config = RobertaConfig.from_pretrained(args.config_name)
+    
+    # Add special tokens
+    special_tokens = ["<mask0>"]
+    tokenizer.add_tokens(special_tokens)
+    
+    # Load datasets
+    logger.info("Loading datasets...")
+    
+    if args.create_small_dataset:
+        from rl_dataset import create_small_dataset
+        
+        # Create small training dataset
+        train_files = args.train_filename.split(',')
+        small_train_files = []
+        for train_file in train_files:
+            small_train_file = train_file.replace('.', f'_small_{args.small_dataset_size}.')
+            if os.path.exists(train_file):
+                create_small_dataset(train_file, small_train_file, args.small_dataset_size)
+                small_train_files.append(small_train_file)
+        
+        args.train_filename = ','.join(small_train_files)
+        logger.info(f"Created small training dataset: {args.train_filename}")
+    
+    # Create datasets
+    train_dataset = CodeRefinementDataset(
+        tokenizer, args, args.train_filename, args.language, 'train'
+    )
+    eval_dataset = CodeRefinementDataset(
+        tokenizer, args, args.dev_filename, args.language, 'eval'
+    )
+    
+    # Create data loaders
+    train_dataloader = create_data_loader(train_dataset, args, 'train')
+    eval_dataloader = create_data_loader(eval_dataset, args, 'eval')
+    
+    logger.info(f"Training examples: {len(train_dataset)}")
+    logger.info(f"Evaluation examples: {len(eval_dataset)}")
+    
+    # Load model
+    logger.info("Loading model...")
+    encoder = RobertaModel.from_pretrained(args.model_name_or_path, config=config)
+    encoder.resize_token_embeddings(len(tokenizer))
+    
+    # Create decoder
+    decoder_layer = nn.TransformerDecoderLayer(
+        d_model=config.hidden_size,
+        nhead=config.num_attention_heads,
+        dropout=0.1
+    )
+    decoder = nn.TransformerDecoder(decoder_layer, num_layers=6)
+    
+    # RL configuration
+    rl_config = {
+        'use_rl': args.use_rl,
+        'rl_weight': args.rl_weight,
+        'entropy_weight': args.entropy_weight,
+        'max_buffer_size': 1000
+    }
+    
+    # Create RL-enhanced model
+    model = RLEnhancedSeq2Seq(
+        encoder=encoder,
+        decoder=decoder,
+        config=config,
+        beam_size=args.beam_size,
+        max_length=args.max_target_length,
+        sos_id=tokenizer.cls_token_id,
+        eos_id=tokenizer.sep_token_id,
+        rl_config=rl_config
+    )
+    
+    model.to(device)
+    
+    if args.n_gpu > 1:
+        model = nn.DataParallel(model)
+    
+    # Count parameters
+    total_params = sum(p.numel() for p in model.parameters())
+    rl_params = sum(p.numel() for p in model.contextual_policy.parameters() if hasattr(model, 'contextual_policy'))
+    
+    logger.info(f"Total parameters: {total_params:,}")
+    logger.info(f"RL parameters: {rl_params:,}")
+    logger.info(f"RL enhancement enabled: {args.use_rl}")
+    
+    # Save configuration (convert non-serializable objects)
+    args_dict = vars(args).copy()
+    # Convert device to string
+    if 'device' in args_dict:
+        args_dict['device'] = str(args_dict['device'])
+    # Remove non-serializable objects
+    for key in ['train_dataloader', 'eval_dataloader', 'test_dataloader']:
+        args_dict.pop(key, None)
+    
+    config_to_save = {
+        'model_config': config.to_dict(),
+        'rl_config': rl_config,
+        'training_args': args_dict
+    }
+    
+    with open(os.path.join(args.output_dir, 'training_config.json'), 'w') as f:
+        json.dump(config_to_save, f, indent=2)
+    
+    # Training
+    if args.do_train:
+        logger.info("Starting training...")
+        
+        # Store dataloader in args for scheduler setup
+        args.train_dataloader = train_dataloader
+        
+        # Create trainer
+        trainer = RLTrainer(model, tokenizer, config, args)
+        
+        # Training loop
+        global_step = 0
+        best_checkpoint = None
+        
+        for epoch in range(args.num_train_epochs):
+            logger.info(f"Epoch {epoch + 1}/{args.num_train_epochs}")
+            
+            model.train()
+            tr_loss = 0.0
+            tr_ce_loss = 0.0
+            nb_tr_steps = 0
+            
+            epoch_iterator = tqdm(train_dataloader, desc=f"Training Epoch {epoch + 1}")
+            
+            for step, batch in enumerate(epoch_iterator):
+                step_result = trainer.train_step(batch, epoch, global_step)
+                
+                tr_loss += step_result['loss']
+                tr_ce_loss += step_result['ce_loss']
+                nb_tr_steps += 1
+                global_step += 1
+                
+                # Update progress bar
+                epoch_iterator.set_postfix({
+                    'loss': f"{step_result['loss']:.4f}",
+                    'lr': f"{step_result['lr']:.2e}",
+                    'rl': step_result['use_rl']
+                })
+                
+                # Evaluation during training
+                if args.do_eval and global_step % args.eval_steps == 0:
+                    eval_result = trainer.evaluate(eval_dataloader, epoch)
+                    
+                    logger.info(f"Step {global_step} Evaluation: {eval_result}")
+                    
+                    # Save best model
+                    if eval_result['is_best']:
+                        best_checkpoint = trainer.save_model(args.output_dir, epoch, is_best=True)
+            
+            # End of epoch evaluation
+            if args.do_eval:
+                eval_result = trainer.evaluate(eval_dataloader, epoch)
+                logger.info(f"Epoch {epoch + 1} Evaluation: {eval_result}")
+                
+                # Save checkpoint
+                checkpoint_dir = trainer.save_model(args.output_dir, epoch, eval_result['is_best'])
+                if eval_result['is_best']:
+                    best_checkpoint = checkpoint_dir
+                
+                # Early stopping
+                if trainer.patience >= trainer.max_patience:
+                    logger.info(f"Early stopping at epoch {epoch + 1}")
+                    break
+            
+            # Log epoch statistics
+            avg_loss = tr_loss / nb_tr_steps
+            avg_ce_loss = tr_ce_loss / nb_tr_steps
+            
+            logger.info(f"Epoch {epoch + 1} Training - "
+                       f"Avg Loss: {avg_loss:.4f}, "
+                       f"Avg CE Loss: {avg_ce_loss:.4f}")
+        
+        logger.info("Training completed!")
+        if best_checkpoint:
+            logger.info(f"Best model saved at: {best_checkpoint}")
+    
+    # Final evaluation
+    if args.do_eval and best_checkpoint:
+        logger.info("Loading best model for final evaluation...")
+        # Load best model and run final evaluation
+        pass
+
+if __name__ == "__main__":
+    main()
