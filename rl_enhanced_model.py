@@ -93,11 +93,21 @@ class ContextualEmbeddingPolicy(nn.Module):
         
         # Cross-attention between tokens and nodes
         if num_nodes > 0:
+            # Prepare attention mask for multi-head attention
+            # If mask is provided, it should be [batch_size, seq_len, num_nodes]
+            # MultiheadAttention expects [batch_size * num_heads, seq_len, num_nodes] or None
+            attn_mask_for_mha = None
+            if mask is not None:
+                # Expand mask for all heads: [B, S, N] -> [B*num_heads, S, N]
+                num_heads = 8  # Match the number of heads in cross_attention_policy
+                attn_mask_for_mha = mask.unsqueeze(1).repeat(1, num_heads, 1, 1)
+                attn_mask_for_mha = attn_mask_for_mha.view(batch_size * num_heads, seq_len, num_nodes)
+            
             cross_attended, cross_attention_weights = self.cross_attention_policy(
                 query=attended_tokens,
                 key=attended_nodes,
                 value=attended_nodes,
-                attn_mask=mask
+                attn_mask=attn_mask_for_mha
             )
         else:
             cross_attended = torch.zeros_like(attended_tokens)
@@ -137,7 +147,7 @@ class RLEnhancedSeq2Seq(nn.Module):
     GraphCodeBERT enhanced with Reinforcement Learning for better contextual embeddings
     """
     def __init__(self, encoder, decoder, config, beam_size=None, max_length=None, 
-                 sos_id=None, eos_id=None, rl_config=None):
+                 sos_id=None, eos_id=None, pad_id=None, rl_config=None):
         super(RLEnhancedSeq2Seq, self).__init__()
         self.encoder = encoder
         self.decoder = decoder
@@ -152,6 +162,7 @@ class RLEnhancedSeq2Seq(nn.Module):
         self.max_length = max_length
         self.sos_id = sos_id
         self.eos_id = eos_id
+        self.pad_id = pad_id if pad_id is not None else 1  # Default to 1 (common pad token)
         
         # RL components
         self.rl_config = rl_config or {}
@@ -183,10 +194,34 @@ class RLEnhancedSeq2Seq(nn.Module):
             # Use provided BLEU scores
             rewards = torch.tensor(bleu_scores, device=predictions.device, dtype=torch.float32)
         else:
-            # Simple exact match reward (can be replaced with CodeBLEU)
-            exact_match = (predictions == targets).all(dim=-1).float()
-            length_penalty = torch.exp(-torch.abs(predictions.size(-1) - targets.size(-1)) / targets.size(-1))
-            rewards = exact_match + 0.1 * length_penalty
+            # Pad predictions to match target length if needed
+            batch_size = predictions.size(0)
+            pred_len = predictions.size(1)
+            target_len = targets.size(1)
+            
+            if pred_len < target_len:
+                # Pad predictions with pad token
+                padding = torch.full((batch_size, target_len - pred_len), 
+                                    self.pad_id, 
+                                    device=predictions.device, 
+                                    dtype=predictions.dtype)
+                predictions = torch.cat([predictions, padding], dim=1)
+            elif pred_len > target_len:
+                # Truncate predictions
+                predictions = predictions[:, :target_len]
+            
+            # Simple token-level accuracy reward
+            matches = (predictions == targets).float()
+            token_accuracy = matches.mean(dim=-1)
+            
+            # Length penalty to encourage appropriate length
+            actual_pred_len = pred_len
+            actual_target_len = target_len
+            length_diff = abs(actual_pred_len - actual_target_len)
+            length_penalty = torch.exp(torch.tensor(-length_diff / max(actual_target_len, 1.0), 
+                                                    device=predictions.device))
+            
+            rewards = token_accuracy + 0.1 * length_penalty
         
         return rewards
     
@@ -241,8 +276,9 @@ class RLEnhancedSeq2Seq(nn.Module):
         
         if self.use_rl and self.training:
             # Use RL policy to enhance embeddings
+            # Don't pass attn_mask to contextual_policy as it's for self-attention, not cross-attention
             enhanced_embeddings, policy_info = self.contextual_policy(
-                token_embeddings, node_embeddings, attn_mask
+                token_embeddings, node_embeddings, mask=None
             )
         else:
             # Use original GraphCodeBERT approach
@@ -356,7 +392,22 @@ class RLEnhancedSeq2Seq(nn.Module):
             
             samples.append(input_ids)
         
-        return torch.cat(samples, dim=0) if samples else torch.tensor([[]], device=encoder_output.device)
+        # Pad all samples to the same length
+        if not samples:
+            return torch.tensor([[]], device=encoder_output.device)
+        
+        max_len = max(s.size(1) for s in samples)
+        padded_samples = []
+        for sample in samples:
+            if sample.size(1) < max_len:
+                padding = torch.full((1, max_len - sample.size(1)), 
+                                    self.pad_id, 
+                                    device=sample.device, 
+                                    dtype=sample.dtype)
+                sample = torch.cat([sample, padding], dim=1)
+            padded_samples.append(sample)
+        
+        return torch.cat(padded_samples, dim=0)
     
     def generate_predictions(self, encoder_output, source_mask):
         """Generate predictions using beam search (original implementation)"""
@@ -366,7 +417,7 @@ class RLEnhancedSeq2Seq(nn.Module):
         for i in range(encoder_output.shape[1]):
             context = encoder_output[:, i:i+1]
             context_mask = source_mask[i:i+1, :]
-            beam = Beam(self.beam_size, self.sos_id, self.eos_id)
+            beam = Beam(self.beam_size, self.sos_id, self.eos_id, device=encoder_output.device)
             input_ids = beam.getCurrentState()
             context = context.repeat(1, self.beam_size, 1)
             context_mask = context_mask.repeat(self.beam_size, 1)
@@ -402,19 +453,20 @@ class RLEnhancedSeq2Seq(nn.Module):
 
 # Import Beam class from original implementation
 class Beam(object):
-    def __init__(self, size, sos, eos):
+    def __init__(self, size, sos, eos, device='cuda'):
         self.size = size
-        self.tt = torch.cuda
-        self.scores = self.tt.FloatTensor(size).zero_()
+        self.device = device
+        # Use the device parameter instead of hardcoding cuda
+        self.scores = torch.zeros(size, dtype=torch.float, device=self.device)
         self.prevKs = []
-        self.nextYs = [self.tt.LongTensor(size).fill_(0)]
+        self.nextYs = [torch.zeros(size, dtype=torch.long, device=self.device)]
         self.nextYs[0][0] = sos
         self._eos = eos
         self.eosTop = False
         self.finished = []
 
     def getCurrentState(self):
-        batch = self.tt.LongTensor(self.nextYs[-1]).view(-1, 1)
+        batch = torch.tensor(self.nextYs[-1], dtype=torch.long, device=self.device).view(-1, 1)
         return batch
 
     def getCurrentOrigin(self):

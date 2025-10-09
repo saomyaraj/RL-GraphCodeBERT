@@ -207,7 +207,12 @@ class RLTrainer:
         }
     
     def evaluate(self, eval_dataloader, epoch):
-        """Evaluation with comprehensive metrics"""
+        """Evaluation with comprehensive metrics
+        
+        Args:
+            eval_dataloader: DataLoader for evaluation
+            epoch: Current epoch number
+        """
         self.model.eval()
         eval_loss = 0.0
         nb_eval_steps = 0
@@ -362,7 +367,7 @@ def main():
     parser.add_argument("--weight_decay", default=0.0, type=float)
     parser.add_argument("--adam_epsilon", default=1e-8, type=float)
     parser.add_argument("--max_grad_norm", default=1.0, type=float)
-    parser.add_argument("--num_train_epochs", default=10, type=int)
+    parser.add_argument("--num_train_epochs", default=2, type=int)
     parser.add_argument("--warmup_steps", default=1000, type=int)
     parser.add_argument("--save_steps", default=1000, type=int)
     parser.add_argument("--eval_steps", default=1000, type=int)
@@ -463,6 +468,7 @@ def main():
         max_length=args.max_target_length,
         sos_id=tokenizer.cls_token_id,
         eos_id=tokenizer.sep_token_id,
+        pad_id=tokenizer.pad_token_id,
         rl_config=rl_config
     )
     

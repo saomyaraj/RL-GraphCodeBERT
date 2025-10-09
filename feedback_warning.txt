@@ -1,0 +1,36 @@
+MODE: Quick Test (100 samples, approximately 5 minutes)
+This is perfect for testing that everything works!
+
+Running training...
+
+C:\Users\Admin\Minor_Project_Student\RL-GraphCodeBERT\.venv\Lib\site-packages\transformers\utils\generic.py:441: FutureWarning: `torch.utils._pytree._register_pytree_node` is deprecated. Please use `torch.utils._pytree.register_pytree_node` instead.
+  _torch_pytree._register_pytree_node(
+C:\Users\Admin\Minor_Project_Student\RL-GraphCodeBERT\.venv\Lib\site-packages\transformers\utils\generic.py:309: FutureWarning: `torch.utils._pytree._register_pytree_node` is deprecated. Please use `torch.utils._pytree.register_pytree_node` instead.
+  _torch_pytree._register_pytree_node(
+10/08/2025 15:16:52 - INFO - __main__ - Device: cuda, GPU count: 1
+10/08/2025 15:16:52 - INFO - __main__ - Loading tokenizer and config...
+C:\Users\Admin\Minor_Project_Student\RL-GraphCodeBERT\.venv\Lib\site-packages\huggingface_hub\file_download.py:945: FutureWarning: `resume_download` is deprecated and will be removed in version 1.0.0. Downloads always resume when possible. If you want to force a new download, use `force_download=True`.
+  warnings.warn(
+10/08/2025 15:16:54 - INFO - __main__ - Loading datasets...
+10/08/2025 15:16:54 - INFO - rl_dataset - Creating small dataset with 100 examples from refinement/data/small/train.buggy-fixed.buggy
+10/08/2025 15:16:54 - INFO - rl_dataset - Small dataset created: refinement/data/small/train_small_100.buggy-fixed_small_100.buggy and refinement/data/small/train_small_100.fixed-fixed_small_100.fixed (100 examples)
+10/08/2025 15:16:54 - INFO - __main__ - Created small training dataset: refinement/data/small/train_small_100.buggy-fixed_small_100.buggy
+10/08/2025 15:16:54 - INFO - rl_dataset - Loading data from refinement/data/small/train_small_100.buggy-fixed_small_100.buggy
+10/08/2025 15:16:54 - INFO - rl_dataset - Loaded 100 examples for train
+10/08/2025 15:16:54 - INFO - rl_dataset - Loading data from refinement/data/small/valid.buggy-fixed.buggy
+10/08/2025 15:16:54 - INFO - rl_dataset - Loaded 5835 examples for eval
+10/08/2025 15:16:54 - INFO - __main__ - Training examples: 100
+10/08/2025 15:16:54 - INFO - __main__ - Evaluation examples: 5835
+10/08/2025 15:16:54 - INFO - __main__ - Loading model...
+C:\Users\Admin\Minor_Project_Student\RL-GraphCodeBERT\.venv\Lib\site-packages\transformers\modeling_utils.py:519: FutureWarning: You are using `torch.load` with `weights_only=False` (the current default value), which uses the default pickle module implicitly. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling (See https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models for more details). In a future release, the default value for `weights_only` will be flipped to `True`. This limits the functions that could be executed during unpickling. Arbitrary objects will no longer be allowed to be loaded via this mode unless they are explicitly allowlisted by the user via `torch.serialization.add_safe_globals`. We recommend you start setting `weights_only=True` for any use case where you don't have full control of the loaded file. Please open an issue on GitHub for any issues related to this experimental feature.
+  return torch.load(checkpoint_file, map_location=map_location)
+Some weights of RobertaModel were not initialized from the model checkpoint at microsoft/graphcodebert-base and are newly initialized: ['roberta.pooler.dense.bias', 'roberta.pooler.dense.weight']
+You should probably TRAIN this model on a down-stream task to be able to use it for predictions and inference.
+10/08/2025 15:16:56 - INFO - __main__ - Total parameters: 177,083,910
+10/08/2025 15:16:56 - INFO - __main__ - RL parameters: 4,579,590
+10/08/2025 15:16:56 - INFO - __main__ - RL enhancement enabled: True
+10/08/2025 15:16:56 - INFO - __main__ - Starting training...
+10/08/2025 15:16:58 - INFO - __main__ - Epoch 1/2
+Training Epoch 1:  98%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████▋   | 49/50 [00:09<00:00,  5.57it/s, loss=1.8113, lr=5.56e-05, rl=0]10/08/2025 15:17:08 - INFO - __main__ - Starting evaluation for epoch 0
+                                                                                                                                                                                                                                                                                                     C:\Users\Admin\Minor_Project_Student\RL-GraphCodeBERT\rl_enhanced_model.py:418: UserWarning: To copy construct from a tensor, it is recommended to use sourceTensor.clone().detach() or sourceTensor.clone().detach().requires_grad_(True), rather than torch.tensor(sourceTensor).65 [00:00<?, ?it/s]
+  batch = torch.tensor(self.nextYs[-1], dtype=torch.long, device=self.device).view(-1, 1)
