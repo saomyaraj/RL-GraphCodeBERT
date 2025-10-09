@@ -12,6 +12,7 @@ import random
 import json
 import time
 import math
+import warnings
 from torch.utils.data import DataLoader
 from transformers import (
     get_linear_schedule_with_warmup, 
@@ -23,6 +24,10 @@ import logging
 from bleu import compute_bleu
 from rl_enhanced_model import RLEnhancedSeq2Seq
 from rl_dataset import CodeRefinementDataset, create_data_loader, evaluate_predictions
+
+# Suppress known non-critical warnings
+warnings.filterwarnings('ignore', category=FutureWarning, module='tree_sitter')
+warnings.filterwarnings('ignore', category=FutureWarning, module='transformers.tokenization_utils_base')
 
 # Logger will be configured in main() to support file logging
 logger = logging.getLogger(__name__)
@@ -480,7 +485,10 @@ def main():
     
     # Load tokenizer and config
     logger.info("Loading tokenizer and config...")
-    tokenizer = RobertaTokenizer.from_pretrained(args.tokenizer_name)
+    tokenizer = RobertaTokenizer.from_pretrained(
+        args.tokenizer_name,
+        clean_up_tokenization_spaces=True  # Explicitly set to avoid warning
+    )
     config = RobertaConfig.from_pretrained(args.config_name)
     
     # Add special tokens

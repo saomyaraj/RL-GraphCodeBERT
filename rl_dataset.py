@@ -9,6 +9,11 @@ import logging
 import pickle
 import os
 import numpy as np
+import warnings
+
+# Suppress tree-sitter deprecation warnings (using older API intentionally)
+warnings.filterwarnings('ignore', category=FutureWarning, module='tree_sitter')
+
 from parser import DFG_python, DFG_java, DFG_ruby, DFG_go, DFG_php, DFG_javascript
 from parser import (remove_comments_and_docstrings, tree_to_token_index, 
                    index_to_code_token, tree_to_variable_index)
