@@ -4,6 +4,7 @@
 
 import argparse
 import os
+import sys
 import torch
 import torch.nn as nn
 import numpy as np
@@ -23,13 +24,57 @@ from bleu import compute_bleu
 from rl_enhanced_model import RLEnhancedSeq2Seq
 from rl_dataset import CodeRefinementDataset, create_data_loader, evaluate_predictions
 
-# Set up logging
-logging.basicConfig(
-    format='%(asctime)s - %(levelname)s - %(name)s - %(message)s',
-    datefmt='%m/%d/%Y %H:%M:%S',
-    level=logging.INFO
-)
+# Logger will be configured in main() to support file logging
 logger = logging.getLogger(__name__)
+
+def setup_logging(log_file=None):
+    """
+    Setup logging configuration with both console and file handlers
+    NO emojis - professional logging only
+    """
+    # Remove any existing handlers
+    for handler in logging.root.handlers[:]:
+        logging.root.removeHandler(handler)
+    
+    # Create formatters
+    detailed_formatter = logging.Formatter(
+        fmt='%(asctime)s | %(levelname)-8s | %(name)s | %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+    
+    console_formatter = logging.Formatter(
+        fmt='%(asctime)s - %(levelname)s - %(message)s',
+        datefmt='%m/%d/%Y %H:%M:%S'
+    )
+    
+    # Console handler
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(console_formatter)
+    
+    # Setup root logger
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    root_logger.addHandler(console_handler)
+    
+    # File handler (if log file is specified)
+    if log_file:
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
+        file_handler = logging.FileHandler(log_file, mode='w', encoding='utf-8')
+        file_handler.setLevel(logging.DEBUG)  # More detailed logs in file
+        file_handler.setFormatter(detailed_formatter)
+        root_logger.addHandler(file_handler)
+        
+        # Write header to log file
+        with open(log_file, 'a', encoding='utf-8') as f:
+            f.write("="*100 + "\n")
+            f.write("RL-Enhanced GraphCodeBERT Training Log\n")
+            f.write(f"Started at: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write("="*100 + "\n\n")
+        
+        logger.info(f"Logging to file: {log_file}")
+    
+    return root_logger
 
 def set_seed(seed):
     """Set random seeds for reproducibility"""
@@ -222,7 +267,7 @@ class RLTrainer:
         logger.info(f"Starting evaluation for epoch {epoch}")
         
         with torch.no_grad():
-            for batch_idx, batch in enumerate(tqdm(eval_dataloader, desc="Evaluating")):
+            for batch_idx, batch in enumerate(tqdm(eval_dataloader, desc="Evaluating", leave=False, position=1)):
                 # Move batch to device
                 for key in batch:
                     if torch.is_tensor(batch[key]):
@@ -298,6 +343,20 @@ class RLTrainer:
                    f"BLEU: {metrics['bleu']:.4f}, "
                    f"Exact Match: {metrics['exact_match']:.4f}")
         
+        # Log detailed evaluation summary to file
+        logger.debug("="*80)
+        logger.debug(f"EVALUATION SUMMARY - Epoch {epoch}")
+        logger.debug("="*80)
+        logger.debug(f"Total examples evaluated: {metrics['count']}")
+        logger.debug(f"Evaluation loss: {eval_loss:.6f}")
+        logger.debug(f"BLEU score: {metrics['bleu']:.6f}")
+        logger.debug(f"Exact match rate: {metrics['exact_match']:.6f}")
+        logger.debug(f"Average reward (last 100): {result['avg_reward_history']:.6f}")
+        logger.debug(f"Best BLEU so far: {self.best_bleu:.6f}")
+        logger.debug(f"Is best model: {result['is_best']}")
+        logger.debug(f"Patience counter: {self.patience}/{self.max_patience}")
+        logger.debug("="*80)
+        
         return result
     
     def save_model(self, output_dir, epoch, is_best=False):
@@ -345,6 +404,7 @@ def main():
     parser.add_argument("--dev_filename", default=None, type=str, required=True)
     parser.add_argument("--test_filename", default=None, type=str)
     parser.add_argument("--output_dir", default="./output", type=str, required=True)
+    parser.add_argument("--log_file", default=None, type=str, help="Path to log file")
     parser.add_argument("--language", default="java", type=str, help="Programming language")
     
     # Training arguments
@@ -363,6 +423,7 @@ def main():
     # Training parameters
     parser.add_argument("--train_batch_size", default=8, type=int)
     parser.add_argument("--eval_batch_size", default=16, type=int)
+    parser.add_argument("--num_workers", default=4, type=int, help="Number of data loading workers (0 = main thread, 4-8 recommended)")
     parser.add_argument("--learning_rate", default=1e-4, type=float)
     parser.add_argument("--weight_decay", default=0.0, type=float)
     parser.add_argument("--adam_epsilon", default=1e-8, type=float)
@@ -383,12 +444,33 @@ def main():
     
     args = parser.parse_args()
     
+    # Setup logging FIRST - before any other operations
+    if args.log_file is None and args.output_dir:
+        args.log_file = os.path.join(args.output_dir, 'training.log')
+    
+    setup_logging(args.log_file)
+    
+    # Log startup information
+    logger.info("="*80)
+    logger.info("RL-Enhanced GraphCodeBERT Training")
+    logger.info("="*80)
+    
     # Setup device
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     args.device = device
     args.n_gpu = torch.cuda.device_count()
     
     logger.info(f"Device: {device}, GPU count: {args.n_gpu}")
+    logger.info(f"PyTorch version: {torch.__version__}")
+    if torch.cuda.is_available():
+        logger.info(f"CUDA version: {torch.version.cuda}")
+        logger.info(f"GPU: {torch.cuda.get_device_name(0)}")
+    
+    # Log all arguments
+    logger.info("Training Arguments:")
+    for arg, value in sorted(vars(args).items()):
+        if arg not in ['device', 'train_dataloader', 'eval_dataloader', 'test_dataloader']:
+            logger.info(f"  {arg}: {value}")
     
     # Set seed
     set_seed(args.seed)
@@ -516,16 +598,44 @@ def main():
         # Training loop
         global_step = 0
         best_checkpoint = None
+        training_start_time = time.time()
+        
+        logger.info("="*80)
+        logger.info("TRAINING CONFIGURATION")
+        logger.info("="*80)
+        logger.info(f"Total epochs: {args.num_train_epochs}")
+        logger.info(f"Training examples: {len(train_dataset)}")
+        logger.info(f"Validation examples: {len(eval_dataset)}")
+        logger.info(f"Train batch size: {args.train_batch_size}")
+        logger.info(f"Eval batch size: {args.eval_batch_size}")
+        logger.info(f"Learning rate: {args.learning_rate}")
+        logger.info(f"RL learning rate: {args.rl_learning_rate}")
+        logger.info(f"RL start epoch: {args.rl_start_epoch}")
+        logger.info(f"Warmup steps: {args.warmup_steps}")
+        logger.info(f"Max gradient norm: {args.max_grad_norm}")
+        logger.info(f"Early stopping patience: {args.early_stopping_patience}")
+        logger.info("="*80)
         
         for epoch in range(args.num_train_epochs):
-            logger.info(f"Epoch {epoch + 1}/{args.num_train_epochs}")
+            epoch_start_time = time.time()
+            logger.info("")
+            logger.info("="*80)
+            logger.info(f"EPOCH {epoch + 1}/{args.num_train_epochs}")
+            logger.info("="*80)
             
             model.train()
             tr_loss = 0.0
             tr_ce_loss = 0.0
             nb_tr_steps = 0
             
-            epoch_iterator = tqdm(train_dataloader, desc=f"Training Epoch {epoch + 1}")
+            # Configure tqdm for better display
+            epoch_iterator = tqdm(
+                train_dataloader, 
+                desc=f"Training Epoch {epoch + 1}",
+                dynamic_ncols=True,
+                leave=True,
+                position=0
+            )
             
             for step, batch in enumerate(epoch_iterator):
                 step_result = trainer.train_step(batch, epoch, global_step)
@@ -552,10 +662,32 @@ def main():
                     if eval_result['is_best']:
                         best_checkpoint = trainer.save_model(args.output_dir, epoch, is_best=True)
             
+            # Calculate epoch statistics
+            epoch_time = time.time() - epoch_start_time
+            avg_loss = tr_loss / nb_tr_steps
+            avg_ce_loss = tr_ce_loss / nb_tr_steps
+            
             # End of epoch evaluation
             if args.do_eval:
                 eval_result = trainer.evaluate(eval_dataloader, epoch)
-                logger.info(f"Epoch {epoch + 1} Evaluation: {eval_result}")
+                
+                # Log comprehensive epoch summary
+                logger.info("")
+                logger.info("="*80)
+                logger.info(f"EPOCH {epoch + 1} SUMMARY")
+                logger.info("="*80)
+                logger.info(f"Training:")
+                logger.info(f"  Time taken: {epoch_time/60:.2f} minutes ({epoch_time:.0f} seconds)")
+                logger.info(f"  Steps: {nb_tr_steps}")
+                logger.info(f"  Average loss: {avg_loss:.6f}")
+                logger.info(f"  Average CE loss: {avg_ce_loss:.6f}")
+                logger.info(f"Evaluation:")
+                logger.info(f"  Loss: {eval_result['eval_loss']:.6f}")
+                logger.info(f"  BLEU: {eval_result['eval_bleu']:.6f}")
+                logger.info(f"  Exact Match: {eval_result['eval_exact_match']:.6f}")
+                logger.info(f"  Best model: {'YES' if eval_result['is_best'] else 'NO'}")
+                logger.info(f"  Best BLEU so far: {trainer.best_bleu:.6f}")
+                logger.info("="*80)
                 
                 # Save checkpoint
                 checkpoint_dir = trainer.save_model(args.output_dir, epoch, eval_result['is_best'])
@@ -564,20 +696,23 @@ def main():
                 
                 # Early stopping
                 if trainer.patience >= trainer.max_patience:
-                    logger.info(f"Early stopping at epoch {epoch + 1}")
+                    logger.info(f"Early stopping triggered at epoch {epoch + 1}")
+                    logger.info(f"No improvement for {trainer.patience} epochs")
                     break
-            
-            # Log epoch statistics
-            avg_loss = tr_loss / nb_tr_steps
-            avg_ce_loss = tr_ce_loss / nb_tr_steps
-            
-            logger.info(f"Epoch {epoch + 1} Training - "
-                       f"Avg Loss: {avg_loss:.4f}, "
-                       f"Avg CE Loss: {avg_ce_loss:.4f}")
         
-        logger.info("Training completed!")
+        # Training complete summary
+        total_training_time = time.time() - training_start_time
+        logger.info("")
+        logger.info("="*80)
+        logger.info("TRAINING COMPLETED")
+        logger.info("="*80)
+        logger.info(f"Total training time: {total_training_time/3600:.2f} hours")
+        logger.info(f"Total epochs completed: {epoch + 1}")
+        logger.info(f"Total steps: {global_step}")
+        logger.info(f"Best BLEU score: {trainer.best_bleu:.6f}")
         if best_checkpoint:
             logger.info(f"Best model saved at: {best_checkpoint}")
+        logger.info("="*80)
     
     # Final evaluation
     if args.do_eval and best_checkpoint:

@@ -352,13 +352,20 @@ def create_data_loader(dataset, args, mode='train'):
         sampler = torch.utils.data.SequentialSampler(dataset)
         batch_size = args.eval_batch_size
     
-    # Use num_workers=0 on Windows to avoid pickling issues with tree_sitter parsers
+    # Optimize data loading for better GPU utilization
+    # Use multiple workers for parallel data loading (CPU preprocessing)
+    # On Windows with tree_sitter, we need to be careful with multiprocessing
+    # Using 4-8 workers typically gives best performance without causing issues
+    num_workers = getattr(args, 'num_workers', 4)  # Default to 4 workers
+    
     data_loader = torch.utils.data.DataLoader(
         dataset,
         sampler=sampler,
         batch_size=batch_size,
-        num_workers=0,  # Changed from 4 to 0 for Windows compatibility
-        pin_memory=True
+        num_workers=num_workers,
+        pin_memory=True,
+        persistent_workers=True if num_workers > 0 else False,  # Keep workers alive between epochs
+        prefetch_factor=2 if num_workers > 0 else None  # Prefetch 2 batches per worker
     )
     
     return data_loader

@@ -94,14 +94,21 @@ class ContextualEmbeddingPolicy(nn.Module):
         # Cross-attention between tokens and nodes
         if num_nodes > 0:
             # Prepare attention mask for multi-head attention
-            # If mask is provided, it should be [batch_size, seq_len, num_nodes]
-            # MultiheadAttention expects [batch_size * num_heads, seq_len, num_nodes] or None
+            # PyTorch MultiheadAttention expects 2D [seq_len, seq_len] or 3D [batch_size * num_heads, seq_len, seq_len]
+            # For cross-attention: [tgt_len, src_len] or [batch_size * num_heads, tgt_len, src_len]
             attn_mask_for_mha = None
-            if mask is not None:
-                # Expand mask for all heads: [B, S, N] -> [B*num_heads, S, N]
-                num_heads = 8  # Match the number of heads in cross_attention_policy
-                attn_mask_for_mha = mask.unsqueeze(1).repeat(1, num_heads, 1, 1)
-                attn_mask_for_mha = attn_mask_for_mha.view(batch_size * num_heads, seq_len, num_nodes)
+            if mask is not None and mask.dim() >= 2:
+                # Get the number of heads from cross_attention_policy
+                num_heads = self.cross_attention_policy.num_heads
+                
+                # If mask is [B, S, N], we need to expand it to [B*num_heads, S, N]
+                if mask.dim() == 3:
+                    # mask: [B, S, N] -> [B, num_heads, S, N] -> [B*num_heads, S, N]
+                    attn_mask_for_mha = mask.unsqueeze(1).expand(batch_size, num_heads, seq_len, num_nodes)
+                    attn_mask_for_mha = attn_mask_for_mha.reshape(batch_size * num_heads, seq_len, num_nodes)
+                elif mask.dim() == 2:
+                    # mask: [S, N] -> [B*num_heads, S, N]
+                    attn_mask_for_mha = mask.unsqueeze(0).expand(batch_size * num_heads, seq_len, num_nodes)
             
             cross_attended, cross_attention_weights = self.cross_attention_policy(
                 query=attended_tokens,
