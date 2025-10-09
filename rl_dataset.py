@@ -38,6 +38,22 @@ def load_parsers():
             logger.warning(f"Failed to load parser for {lang}: {e}")
     return parsers
 
+# Global variable for worker process parsers
+_worker_parsers = None
+
+def _worker_init_fn(worker_id):
+    """Initialize parsers in each worker process to avoid pickling issues"""
+    global _worker_parsers
+    _worker_parsers = load_parsers()
+    logger.debug(f"Worker {worker_id}: Initialized parsers")
+
+def _get_worker_parsers():
+    """Get parsers for current worker (or main process)"""
+    global _worker_parsers
+    if _worker_parsers is None:
+        _worker_parsers = load_parsers()
+    return _worker_parsers
+
 def extract_dataflow(code, parser, lang):
     """Extract dataflow from code using tree-sitter"""
     try:
@@ -86,9 +102,12 @@ class CodeRefinementDataset(Dataset):
         self.language = language
         self.mode = mode
         
-        # Load parsers
-        self.parsers = load_parsers()
-        if language not in self.parsers:
+        # Don't store parsers as instance variable to avoid pickle issues
+        # Parsers will be initialized per-worker via worker_init_fn
+        
+        # Verify language is supported
+        parsers = _get_worker_parsers()
+        if language not in parsers:
             raise ValueError(f"Language {language} not supported")
         
         # Load data
@@ -196,9 +215,12 @@ class CodeRefinementDataset(Dataset):
         source = example['source']
         target = example['target']
         
+        # Get parsers from worker-specific storage (avoids pickle issues)
+        parsers = _get_worker_parsers()
+        
         # Extract dataflow for source
         source_tokens, source_dfg = extract_dataflow(
-            source, self.parsers[self.language], self.language
+            source, parsers[self.language], self.language
         )
         
         # Tokenize source
@@ -365,7 +387,8 @@ def create_data_loader(dataset, args, mode='train'):
         num_workers=num_workers,
         pin_memory=True,
         persistent_workers=True if num_workers > 0 else False,  # Keep workers alive between epochs
-        prefetch_factor=2 if num_workers > 0 else None  # Prefetch 2 batches per worker
+        prefetch_factor=2 if num_workers > 0 else None,  # Prefetch 2 batches per worker
+        worker_init_fn=_worker_init_fn if num_workers > 0 else None  # Initialize parsers in each worker
     )
     
     return data_loader
