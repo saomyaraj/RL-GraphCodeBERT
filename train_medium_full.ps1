@@ -3,13 +3,13 @@
 
 param(
     [Parameter(Mandatory=$false)]
-    [int]$BatchSize = 8,
+    [int]$BatchSize = 16,
     
     [Parameter(Mandatory=$false)]
     [int]$EvalBatchSize = 16,
     
     [Parameter(Mandatory=$false)]
-    [int]$NumEpochs = 2,
+    [int]$NumEpochs = 100,
     
     [Parameter(Mandatory=$false)]
     [switch]$SkipConfirmation
@@ -29,7 +29,6 @@ Write-Host ""
 # Check if medium dataset exists
 $mediumTrainPath = Join-Path $ProjectRoot "refinement\data\medium\train.buggy-fixed.buggy"
 $mediumValidPath = Join-Path $ProjectRoot "refinement\data\medium\valid.buggy-fixed.buggy"
-$mediumTestPath = Join-Path $ProjectRoot "refinement\data\medium\test.buggy-fixed.buggy"
 
 if (-not (Test-Path $mediumTrainPath)) {
     Write-Host "ERROR: Medium training dataset not found at: $mediumTrainPath" -ForegroundColor Red
@@ -121,7 +120,7 @@ $env:TERM = "xterm"
     --warmup_steps 1000 `
     --save_steps 2000 `
     --eval_steps 2000 `
-    --early_stopping_patience 3
+    --early_stopping_patience 15
 
 $exitCode = $LASTEXITCODE
 

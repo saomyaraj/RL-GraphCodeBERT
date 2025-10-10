@@ -1,0 +1,705 @@
+================================================================================
+RL-ENHANCED GRAPHCODEBERT - CODE REFINEMENT TASK COMPLETE GUIDE
+================================================================================
+
+================================================================================
+1. TASK OVERVIEW
+================================================================================
+
+TASK NAME: Code Refinement (Bug Fixing)
+OBJECTIVE: Train an RL-enhanced GraphCodeBERT model to automatically fix bugs in code
+
+INPUT:  Buggy Java code snippets
+OUTPUT: Fixed Java code snippets
+METRIC: BLEU score (measures similarity between generated and ground truth fixes)
+
+TASK TYPE: Sequence-to-sequence generation with reinforcement learning
+
+KEY INNOVATION:
+- Uses Reinforcement Learning (RL) to improve contextual embeddings
+- RL policy learns better token-node interactions from Data Flow Graphs (DFG)
+- Combines supervised learning (cross-entropy) with RL (policy gradient)
+
+================================================================================
+2. SYSTEM ARCHITECTURE
+================================================================================
+
+COMPONENTS:
+┌─────────────────────────────────────────────────────────────────────────┐
+│                         RL-Enhanced GraphCodeBERT                        │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│  ┌─────────────────────┐      ┌─────────────────────────────────────┐  │
+│  │   GraphCodeBERT     │      │   Contextual Embedding Policy       │  │
+│  │     Encoder         │ ───> │     (RL Component)                  │  │
+│  │   (RoBERTa-based)   │      │                                     │  │
+│  │                     │      │  - Token Attention Policy           │  │
+│  │  - Token Embeddings │      │  - Node Attention Policy            │  │
+│  │  - DFG Node Info    │      │  - Cross-Attention Policy           │  │
+│  └─────────────────────┘      │  - Adaptive Weight Network          │  │
+│           │                   │  - Value Function (for RL)          │  │
+│           │                   └─────────────────────────────────────┘  │
+│           ▼                                │                            │
+│  ┌─────────────────────┐                  │                            │
+│  │  Enhanced           │ <────────────────┘                            │
+│  │  Embeddings         │                                               │
+│  └─────────────────────┘                                               │
+│           │                                                             │
+│           ▼                                                             │
+│  ┌─────────────────────┐                                               │
+│  │   Transformer       │                                               │
+│  │     Decoder         │                                               │
+│  │   (6 layers)        │                                               │
+│  └─────────────────────┘                                               │
+│           │                                                             │
+│           ▼                                                             │
+│  ┌─────────────────────┐                                               │
+│  │   Language Model    │                                               │
+│  │      Head           │                                               │
+│  └─────────────────────┘                                               │
+│           │                                                             │
+│           ▼                                                             │
+│     Fixed Code                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+
+KEY FILES:
+- rl_train_complete.py     : Main training Scripts
+- rl_enhanced_model.py     : Model architecture
+- rl_dataset.py            : Data loading & preprocessing
+- train_medium_full.ps1    : PowerShell launcher script
+
+================================================================================
+3. TRAINING PIPELINE FLOW
+================================================================================
+
+COMPLETE EXECUTION FLOW:
+
+START
+  │
+  ├─> [1] INITIALIZATION
+  │     ├─ Setup logging (file + console)
+  │     ├─ Detect & configure GPU/CPU
+  │     ├─ Set random seeds (reproducibility)
+  │     ├─ Create output directory with timestamp
+  │     └─ Log system information
+  │
+  ├─> [2] LOAD COMPONENTS
+  │     ├─ Load RoBERTa tokenizer
+  │     ├─ Load GraphCodeBERT config
+  │     ├─ Add special tokens (<mask0>)
+  │     ├─ Initialize tree-sitter parsers (Java, Python, etc.)
+  │     └─ Load pretrained GraphCodeBERT encoder
+  │
+  ├─> [3] CREATE DATASETS
+  │     ├─ Read buggy code files (.buggy)
+  │     ├─ Read fixed code files (.fixed)
+  │     │
+  │     ├─ FOR EACH CODE PAIR:
+  │     │   ├─ Parse code with tree-sitter
+  │     │   ├─ Extract Data Flow Graph (DFG)
+  │     │   ├─ Tokenize code
+  │     │   ├─ Create position indices (for DFG nodes)
+  │     │   ├─ Create attention masks
+  │     │   └─ Store as Example object
+  │     │
+  │     ├─ Create PyTorch Datasets
+  │     │   ├─ Training: 52,364 examples
+  │     │   ├─ Validation: 6,545 examples
+  │     │   └─ Test: 6,545 examples
+  │     │
+  │     └─ Create DataLoaders
+  │         ├─ Multi-worker data loading (6 workers)
+  │         ├─ Batch collation
+  │         └─ Shuffle training data
+  │
+  ├─> [4] BUILD MODEL
+  │     ├─ Create encoder from pretrained GraphCodeBERT
+  │     ├─ Resize token embeddings (for special tokens)
+  │     ├─ Create Transformer decoder (6 layers)
+  │     ├─ Initialize RL policy network
+  │     ├─ Create RLEnhancedSeq2Seq model
+  │     ├─ Move to GPU
+  │     └─ Enable DataParallel if multiple GPUs
+  │
+  ├─> [5] SETUP OPTIMIZATION
+  │     ├─ Create optimizer groups:
+  │     │   ├─ Main model parameters (LR: 5e-5)
+  │     │   ├─ No-decay parameters (bias, LayerNorm)
+  │     │   └─ RL parameters (LR: 1e-5)
+  │     │
+  │     ├─ Create learning rate scheduler
+  │     │   ├─ Type: Linear with warmup
+  │     │   ├─ Warmup: 1000 steps
+  │     │   └─ Total steps: ~13,000 (2 epochs)
+  │     │
+  │     └─ Initialize RLTrainer object
+  │
+  ├─> [6] TRAINING LOOP (FOR EACH EPOCH)
+  │     │
+  │     ├─ [TRAINING PHASE]
+  │     │   │
+  │     │   └─ FOR EACH BATCH:
+  │     │       ├─ Move batch to GPU
+  │     │       │
+  │     │       ├─ [FORWARD PASS]
+  │     │       │   ├─ Extract token & node embeddings
+  │     │       │   ├─ IF RL ENABLED (epoch >= rl_start_epoch):
+  │     │       │   │   ├─ Apply RL policy to enhance embeddings
+  │     │       │   │   │   ├─ Token attention policy
+  │     │       │   │   │   ├─ Node attention policy
+  │     │       │   │   │   ├─ Cross-attention (tokens ↔ nodes)
+  │     │       │   │   │   ├─ Adaptive weighting
+  │     │       │   │   │   └─ Value function estimation
+  │     │       │   │   │
+  │     │       │   │   └─ Compute RL losses
+  │     │       │   │       ├─ Policy gradient loss
+  │     │       │   │       ├─ Value function loss
+  │     │       │   │       └─ Entropy bonus (exploration)
+  │     │       │   │
+  │     │       │   ├─ ELSE (standard GraphCodeBERT):
+  │     │       │   │   └─ Use original node-to-token averaging
+  │     │       │   │
+  │     │       │   ├─ Pass through decoder
+  │     │       │   ├─ Compute cross-entropy loss
+  │     │       │   └─ Combine losses: CE + RL_weight * RL_loss
+  │     │       │
+  │     │       ├─ [BACKWARD PASS]
+  │     │       │   ├─ Compute gradients
+  │     │       │   ├─ Clip gradients (max_norm=1.0)
+  │     │       │   ├─ Update parameters
+  │     │       │   └─ Step learning rate scheduler
+  │     │       │
+  │     │       ├─ Log metrics every 10 steps
+  │     │       │   ├─ Loss, CE loss, learning rate
+  │     │       │   └─ RL metrics (if enabled)
+  │     │       │
+  │     │       └─ Evaluate every 2000 steps (if configured)
+  │     │
+  │     ├─ [EVALUATION PHASE] (END OF EPOCH)
+  │     │   │
+  │     │   └─ FOR EACH VALIDATION BATCH:
+  │     │       ├─ Disable RL (use standard GraphCodeBERT)
+  │     │       ├─ Compute validation loss
+  │     │       ├─ Generate predictions with beam search
+  │     │       │   ├─ Beam size: 10
+  │     │       │   ├─ Max length: 256 tokens
+  │     │       │   └─ Select best beam
+  │     │       │
+  │     │       └─ Collect predictions & references
+  │     │
+  │     ├─ [METRICS COMPUTATION]
+  │     │   ├─ Calculate BLEU score
+  │     │   ├─ Calculate exact match rate
+  │     │   └─ Average reward history
+  │     │
+  │     ├─ [CHECKPOINT SAVING]
+  │     │   ├─ IF BEST BLEU:
+  │     │   │   ├─ Save to checkpoint-best-bleu/
+  │     │   │   ├─ Update best_bleu
+  │     │   │   └─ Reset patience counter
+  │     │   │
+  │     │   └─ Save epoch checkpoint
+  │     │       └─ checkpoint-epoch-N/
+  │     │
+  │     ├─ [EARLY STOPPING CHECK]
+  │     │   ├─ IF no improvement for 3 epochs:
+  │     │   │   └─ STOP TRAINING
+  │     │   └─ ELSE: Continue to next epoch
+  │     │
+  │     └─ Log comprehensive epoch summary
+  │
+  └─> [7] TRAINING COMPLETE
+        ├─ Log final statistics
+        ├─ Save summary
+        └─ Return best model checkpoint path
+
+END
+
+TIMELINE FOR 100 EPOCHS ON MEDIUM DATASET:
+- Estimated steps per epoch: ~6,545 (52,364 / 8)
+- Total steps: ~654,500
+- Estimated time: 500-600 hours (GPU-dependent)
+- With early stopping: May stop earlier if no improvement
+
+================================================================================
+4. DATA PROCESSING
+================================================================================
+
+DATA FORMAT:
+
+Input Files:
+  - refinement/data/medium/train.buggy-fixed.buggy
+  - refinement/data/medium/train.buggy-fixed.fixed
+  - refinement/data/medium/valid.buggy-fixed.buggy
+  - refinement/data/medium/valid.buggy-fixed.fixed
+  - refinement/data/medium/test.buggy-fixed.buggy
+  - refinement/data/medium/test.buggy-fixed.fixed
+
+File Structure:
+  Each line = one code example
+  Paired files must have same number of lines
+  Line N in .buggy corresponds to line N in .fixed
+
+Example:
+  Buggy:  public void sort(int[] arr) { for(int i=0; i<arr.lengt; i++) {...} }
+  Fixed:  public void sort(int[] arr) { for(int i=0; i<arr.length; i++) {...} }
+
+PREPROCESSING STEPS:
+
+1. Code Parsing (Tree-sitter):
+   ├─ Parse buggy code into AST (Abstract Syntax Tree)
+   ├─ Parse fixed code into AST
+   └─ Extract code tokens
+
+2. Data Flow Graph Extraction:
+   ├─ Identify variables
+   ├─ Track variable definitions and uses
+   ├─ Build dependency graph
+   └─ Extract DFG tuples: (var_name, index, type, edges)
+
+3. Tokenization:
+   ├─ Use RoBERTa tokenizer
+   ├─ Add special tokens: [CLS], [SEP], [PAD], <mask0>
+   ├─ Max source length: 320 tokens
+   └─ Max target length: 256 tokens
+
+4. Position Index Creation:
+   ├─ Token positions: >= 2
+   ├─ DFG node positions: 0
+   └─ Special tokens: 1
+
+5. Attention Mask Creation:
+   ├─ Token-to-token attention: allowed
+   ├─ Token-to-node attention: allowed
+   ├─ Node-to-token attention: allowed (via DFG)
+   └─ Padding positions: masked
+
+BATCH FORMAT:
+
+After collation, each batch contains:
+  - source_ids: [batch_size, 320] - Input token IDs
+  - source_mask: [batch_size, 320] - Attention mask
+  - position_idx: [batch_size, 320] - Position indices
+  - attn_mask: [batch_size, 320, 320] - Full attention mask
+  - target_ids: [batch_size, 256] - Output token IDs
+  - target_mask: [batch_size, 256] - Target attention mask
+
+DATALOADER CONFIGURATION:
+
+Training DataLoader:
+  - Batch size: 8
+  - Shuffle: True
+  - Num workers: 6 (parallel data loading)
+  - Pin memory: True (faster GPU transfer)
+  - Drop last: False
+
+Validation DataLoader:
+  - Batch size: 16 (can be larger, no gradients)
+  - Shuffle: False
+  - Num workers: 6
+  - Pin memory: True
+  - Drop last: False
+
+================================================================================
+5. MODEL COMPONENTS
+================================================================================
+
+ENCODER: GraphCodeBERT (microsoft/graphcodebert-base)
+  - Architecture: RoBERTa-based
+  - Hidden size: 768
+  - Layers: 12
+  - Attention heads: 12
+  - Parameters: ~125M
+  - Vocab size: 50,265 + 1 special token = 50,266
+
+RL POLICY NETWORK: ContextualEmbeddingPolicy
+  Components:
+    1. Token Attention Policy
+       ├─ Linear(768 → 384) + ReLU + Dropout
+       ├─ Linear(384 → 192) + ReLU
+       └─ Linear(192 → 1) + Sigmoid
+       Purpose: Learn importance weights for each token
+    
+    2. Node Attention Policy
+       ├─ Linear(768 → 384) + ReLU + Dropout
+       ├─ Linear(384 → 192) + ReLU
+       └─ Linear(192 → 1) + Sigmoid
+       Purpose: Learn importance weights for each DFG node
+    
+    3. Cross-Attention Policy
+       ├─ MultiheadAttention(768, 8 heads)
+       └─ Dropout(0.1)
+       Purpose: Learn token-node interactions
+    
+    4. Adaptive Weighting Network
+       ├─ Linear(768*2 → 768) + ReLU + Dropout
+       └─ Linear(768 → 3) + Softmax
+       Purpose: Combine token, node, and cross-attention features
+    
+    5. Value Function (for RL)
+       ├─ Linear(768 → 384) + ReLU + Dropout
+       └─ Linear(384 → 1)
+       Purpose: Estimate state value for policy gradient
+
+  Parameters: ~3M additional parameters
+
+DECODER: Transformer Decoder
+  - Layers: 6
+  - Hidden size: 768
+  - Attention heads: 12
+  - Feedforward size: 3072
+  - Parameters: ~45M
+
+LANGUAGE MODEL HEAD:
+  - Linear(768 → 50,266)
+  - Weight tied with encoder embeddings
+  - Parameters shared with encoder
+
+TOTAL PARAMETERS: ~173M (125M + 3M + 45M)
+  - Trainable: 173M
+  - RL-specific: 3M
+
+BEAM SEARCH CONFIGURATION:
+  - Beam size: 10
+  - Max length: 256
+  - Length penalty: None (could be added)
+  - Early stopping: True (when EOS token is generated)
+
+================================================================================
+6. TRAINING CONFIGURATION
+================================================================================
+
+CURRENT CONFIGURATION (train_medium_full.ps1):
+
+Dataset:
+  └─ Medium dataset: 52,364 training examples
+
+Hyperparameters:
+  ├─ Batch size (train): 8
+  ├─ Batch size (eval): 16
+  ├─ Number of epochs: 2 (currently set, can increase to 100)
+  ├─ Learning rate: 5e-5
+  ├─ RL learning rate: 1e-5
+  ├─ Weight decay: 0.0
+  ├─ Max gradient norm: 1.0
+  ├─ Warmup steps: 1000
+  ├─ Beam size: 10
+  └─ Seed: 42
+
+RL Configuration:
+  ├─ Use RL: True
+  ├─ RL start epoch: 1 (RL enabled from epoch 1)
+  ├─ RL weight: 0.1
+  └─ Entropy weight: 0.01
+
+Evaluation & Checkpointing:
+  ├─ Eval steps: 2000 (evaluate every 2000 training steps)
+  ├─ Save steps: 2000 (not currently used)
+  ├─ Early stopping patience: 3 epochs
+  └─ Metric for best model: BLEU score
+
+Data Loading:
+  ├─ Num workers: 6
+  ├─ Pin memory: True
+  └─ Prefetch factor: 2 (default)
+
+Output:
+  ├─ Output directory: results/medium_full_<epochs>ep_<timestamp>/
+  ├─ Log file: training.log
+  └─ Config file: training_config.json
+
+CONFIGURATION FOR 100 EPOCHS:
+
+TO MODIFY: Edit train_medium_full.ps1, line 13:
+  Change: [int]$NumEpochs = 2
+  To:     [int]$NumEpochs = 100
+
+ESTIMATED TRAINING TIME (100 epochs):
+  - Steps per epoch: ~6,545
+  - Total steps: ~654,500
+  - Time per step: ~0.5-1.0 seconds (GPU-dependent)
+  - Total time: 90-180 hours (4-8 days)
+  - With early stopping: May stop earlier (patience=3)
+
+RECOMMENDED ADJUSTMENTS FOR 100 EPOCHS:
+  1. Increase early stopping patience to 10-15
+  2. Consider increasing eval_steps to 5000-10000
+  3. Add learning rate decay schedule
+  4. Consider adding validation loss monitoring
+
+================================================================================
+7. CHECKPOINT MANAGEMENT
+================================================================================
+
+CURRENT CHECKPOINT STRATEGY:
+
+Checkpoint Types:
+  1. Best Model (by BLEU)
+     Location: checkpoint-best-bleu/
+     Trigger: New best BLEU score achieved
+     Action: Save model, overwrite previous best
+  
+  2. Epoch Checkpoints
+     Location: checkpoint-epoch-N/
+     Trigger: End of each epoch
+     Action: Save model with epoch number
+
+Checkpoint Contents:
+  ├─ pytorch_model.bin    - Model state dict
+  ├─ training_args.bin    - Training arguments
+  ├─ config.json          - Model configuration
+  ├─ tokenizer_config.json - Tokenizer config
+  ├─ vocab.json           - Vocabulary
+  └─ merges.txt           - BPE merges
+
+================================================================================
+8. EXPECTED OUTPUTS & METRICS
+================================================================================
+
+TRAINING METRICS (LOGGED EVERY STEP):
+
+Per-Step Metrics:
+  ├─ Total loss: CE loss + RL loss
+  ├─ Cross-entropy loss: Language modeling loss
+  ├─ Learning rate: Current LR from scheduler
+  └─ RL status: Enabled/Disabled
+
+RL Metrics (when RL is enabled):
+  ├─ Policy loss: Policy gradient loss
+  ├─ Value loss: Value function MSE
+  ├─ Entropy: Policy entropy (exploration measure)
+  └─ Average reward: Mean reward in batch
+
+EVALUATION METRICS (EVERY 2000 STEPS & END OF EPOCH):
+
+Primary Metrics:
+  ├─ BLEU score: 0-100 (main metric for best model selection)
+  ├─ Exact match: 0-1 (percentage of perfectly fixed code)
+  └─ Evaluation loss: Validation set loss
+
+Secondary Metrics:
+  └─ Average reward history: Mean reward over last 100 steps
+
+EXPECTED METRIC RANGES (BASED ON LITERATURE):
+
+Initial (Random):
+  ├─ BLEU: 0-5
+  ├─ Exact match: 0%
+  └─ Loss: 5-10
+
+After Epoch 1:
+  ├─ BLEU: 5-15
+  ├─ Exact match: 0-1%
+  └─ Loss: 2-4
+
+After 2 Epochs:
+  ├─ BLEU: 10-20
+  ├─ Exact match: 0-2%
+  └─ Loss: 1.5-3
+
+After 100 Epochs (expected):
+  ├─ BLEU: 30-50 (depending on data quality)
+  ├─ Exact match: 5-15%
+  └─ Loss: 0.5-1.5
+
+BENCHMARK COMPARISON:
+
+State-of-the-art (from literature):
+  ├─ CodeBERT: BLEU ~40-45
+  ├─ GraphCodeBERT: BLEU ~45-50
+  └─ RL-Enhanced (expected): BLEU ~50-55
+
+OUTPUT FILES:
+
+After Training:
+  results/medium_full_100ep_<timestamp>/
+    ├─ training.log              - Complete training log
+    ├─ training_config.json      - Full configuration
+    ├─ checkpoint-best-bleu/     - Best model
+    │   ├─ pytorch_model.bin     - 500 MB
+    │   ├─ config.json
+    │   ├─ training_args.bin
+    │   └─ tokenizer files
+    └─ checkpoint-epoch-N/       - Recent epoch checkpoints
+
+Log File Contents:
+  ├─ System information (GPU, CUDA, PyTorch version)
+  ├─ Training configuration (all hyperparameters)
+  ├─ Dataset statistics (sizes, examples)
+  ├─ Model architecture (parameter counts)
+  ├─ Per-step training metrics
+  ├─ Per-epoch summaries
+  │   ├─ Training time
+  │   ├─ Average losses
+  │   ├─ Evaluation results
+  │   ├─ Best model status
+  │   └─ Early stopping status
+  └─ Final training summary
+      ├─ Total time
+      ├─ Total steps
+      ├─ Best BLEU achieved
+      └─ Best checkpoint path
+
+================================================================================
+11. USAGE INSTRUCTIONS
+================================================================================
+
+STEP-BY-STEP GUIDE FOR 100 EPOCH TRAINING:
+
+STEP 1: Verify Prerequisites
+  ```powershell
+  # Check GPU
+  nvidia-smi
+  
+  # Activate virtual environment
+  .\.venv\Scripts\Activate.ps1
+  
+  # Verify Python packages
+  python -c "import torch; print(f'PyTorch: {torch.__version__}'); print(f'CUDA: {torch.cuda.is_available()}')"
+  
+  # Check dataset
+  Get-Content refinement\data\medium\train.buggy-fixed.buggy | Measure-Object -Line
+  # Should show: Lines: 52364
+  ```
+
+STEP 2: Test with 2 Epochs First (Recommended)
+  ```powershell
+  # Run with default 2 epochs
+  .\train_medium_full.ps1
+  
+  # This will:
+  # - Test that everything works
+  # - Give you metrics to estimate 100-epoch performance
+  # - Take ~10-12 hours
+  ```
+
+STEP 3: Modify Configuration for 100 Epochs
+  
+  Open train_medium_full.ps1 in editor:
+  
+  Line 13: Change NumEpochs
+    FROM: [int]$NumEpochs = 2
+    TO:   [int]$NumEpochs = 100
+  
+  Line 124: Change early stopping patience
+    FROM: --early_stopping_patience 3
+    TO:   --early_stopping_patience 15
+
+STEP 4: (Optional) Implement Checkpoint Cleanup
+  
+  Edit rl_train_complete.py, add import at top:
+  ```python
+  import shutil
+  ```
+  
+  Modify save_model() method (see Issue #1 and #2 fixes above)
+
+STEP 5: Run Full Training
+  ```powershell
+  # Start training
+  .\train_medium_full.ps1 -NumEpochs 100 -SkipConfirmation
+  
+  # Training will create:
+  # results\medium_full_100ep_<timestamp>\
+  ```
+
+STEP 6: Monitor Training
+  
+  Option 1: Watch console output
+  ```powershell
+  # Training runs in current terminal
+  # Progress bars show epoch/batch progress
+  ```
+  
+  Option 2: Monitor log file (in another terminal)
+  ```powershell
+  # Get latest results directory
+  $latest = Get-ChildItem results\ | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  
+  # Watch log file
+  Get-Content $latest.FullName\training.log -Wait | Select-String "EPOCH|BLEU"
+  ```
+  
+  Option 3: Monitor GPU usage
+  ```powershell
+  # In another terminal
+  while ($true) { nvidia-smi; Start-Sleep 5; Clear-Host }
+  ```
+
+STEP 7: Handle Interruptions
+  
+  If training is interrupted:
+  ```powershell
+  # Check last checkpoint
+  Get-ChildItem results\medium_full_100ep_*\checkpoint-*
+  
+  # Resume from checkpoint (not currently implemented)
+  # Would need to add --resume_from_checkpoint argument
+  ```
+
+STEP 8: Evaluate Best Model
+  
+  After training completes:
+  ```powershell
+  # Find best checkpoint
+  $results = Get-ChildItem results\ | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  $best = Join-Path $results.FullName "checkpoint-best-bleu"
+  
+  Write-Host "Best model: $best"
+  
+  # Check training log for final BLEU
+  Get-Content $results.FullName\training.log | Select-String "Best BLEU" | Select-Object -Last 1
+  ```
+
+EXPECTED CONSOLE OUTPUT DURING TRAINING:
+
+```
+================================================================================================
+                RL-Enhanced GraphCodeBERT - Medium Dataset Training
+================================================================================================
+
+Dataset Information:
+  Training examples: 52364
+  Validation examples: 6545
+
+Estimated Training Time:
+  Batches per epoch: 6546
+  Total batches: 654600
+  Estimated duration: 227.7 hours
+
+COMMON COMMANDS:
+
+1. Start training with default settings (2 epochs):
+   ```powershell
+   .\train_medium_full.ps1
+   ```
+
+2. Start training with 100 epochs:
+   ```powershell
+   .\train_medium_full.ps1 -NumEpochs 100
+   ```
+
+3. Custom batch size and epochs:
+   ```powershell
+   .\train_medium_full.ps1 -BatchSize 4 -NumEpochs 100
+   ```
+
+4. Skip confirmation prompt:
+   ```powershell
+   .\train_medium_full.ps1 -NumEpochs 100 -SkipConfirmation
+   ```
+
+5. Check available GPU memory before training:
+   ```powershell
+   nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits
+   ```
+
+6. Estimate disk space needed:
+   ```powershell
+   # 500 MB per checkpoint * (1 best + 5 recent epochs) = ~3 GB
+   # Or if saving all: 500 MB * 101 checkpoints = ~50 GB
+   ```
+
+================================================================================
+END OF DOCUMENT
+================================================================================

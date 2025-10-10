@@ -280,25 +280,33 @@ class CodeRefinementDataset(Dataset):
         source_mask += [0] * padding_length
         
         # Create full attention mask for tokens and DFG
-        attn_mask = torch.zeros((max_source_length + max_dfg_length, 
-                                max_source_length + max_dfg_length), dtype=torch.bool)
+        total_length = max_source_length + max_dfg_length
+        attn_mask = torch.zeros((total_length, total_length), dtype=torch.bool)
+        
+        # Number of actual source tokens (before DFG)
+        num_source_tokens = len(source_tokens) - len(source_dfg)
         
         # Token to token attention
-        for i in range(len(source_tokens)):
-            for j in range(len(source_tokens)):
+        for i in range(min(num_source_tokens, total_length)):
+            for j in range(min(num_source_tokens, total_length)):
                 attn_mask[i][j] = True
         
         # Token to DFG attention
-        for i in range(len(source_tokens)):
+        for i in range(min(num_source_tokens, total_length)):
             for j, (start, end) in enumerate(dfg_to_code):
-                if start <= i < end:
-                    attn_mask[i][len(source_tokens) + j] = True
-                    attn_mask[len(source_tokens) + j][i] = True
+                dfg_index = num_source_tokens + j
+                if dfg_index < total_length and start <= i < end:
+                    attn_mask[i][dfg_index] = True
+                    attn_mask[dfg_index][i] = True
         
         # DFG to DFG attention
         for i, connections in enumerate(dfg_to_dfg):
-            for j in connections:
-                attn_mask[len(source_tokens) + i][len(source_tokens) + j] = True
+            dfg_i = num_source_tokens + i
+            if dfg_i < total_length:
+                for j in connections:
+                    dfg_j = num_source_tokens + j
+                    if dfg_j < total_length:
+                        attn_mask[dfg_i][dfg_j] = True
         
         # Process target
         target_tokens = self.tokenizer.tokenize(target)[:self.args.max_target_length - 2]
@@ -372,6 +380,8 @@ class CodeSearchDataset(Dataset):
 
 def create_data_loader(dataset, args, mode='train'):
     """Create data loader for training/evaluation"""
+    import platform
+    
     if mode == 'train':
         sampler = torch.utils.data.RandomSampler(dataset)
         batch_size = args.train_batch_size
@@ -381,9 +391,14 @@ def create_data_loader(dataset, args, mode='train'):
     
     # Optimize data loading for better GPU utilization
     # Use multiple workers for parallel data loading (CPU preprocessing)
-    # On Windows with tree_sitter, we need to be careful with multiprocessing
-    # Using 4-8 workers typically gives best performance without causing issues
-    num_workers = getattr(args, 'num_workers', 4)  # Default to 4 workers
+    # On Windows with tree_sitter, multiprocessing can cause issues
+    # Use 0 workers on Windows to avoid pickling problems
+    num_workers = getattr(args, 'num_workers', 4)
+    
+    # Force num_workers=0 on Windows to avoid multiprocessing issues
+    if platform.system() == 'Windows':
+        num_workers = 0
+        logger.info(f"Windows detected: Using num_workers=0 for {mode} dataloader")
     
     data_loader = torch.utils.data.DataLoader(
         dataset,

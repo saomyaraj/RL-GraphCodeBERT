@@ -14,6 +14,8 @@ import time
 import math
 import warnings
 from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 from transformers import (
     get_linear_schedule_with_warmup, 
     RobertaConfig, RobertaTokenizer, RobertaModel
@@ -102,14 +104,20 @@ class RLTrainer:
         self.rl_start_epoch = args.rl_start_epoch
         self.reward_history = []
         self.best_bleu = 0.0
+        self.best_loss = float('inf')  # IMPROVEMENT #2: Track best loss
         self.patience = 0
         self.max_patience = getattr(args, 'early_stopping_patience', 5)
+        
+        # IMPROVEMENT #3: Setup TensorBoard writer
+        self.writer = SummaryWriter(log_dir=args.output_dir) if hasattr(args, 'output_dir') else None
+        logger.info(f"TensorBoard logging enabled: {self.writer is not None}")
         
         # Setup optimizers
         self.setup_optimizers()
         
         # Setup scheduler
         self.setup_scheduler()
+
         
     def setup_optimizers(self):
         """Setup optimizers for different components"""
@@ -142,18 +150,30 @@ class RLTrainer:
         self.optimizer = AdamW(optimizer_grouped_parameters, eps=self.args.adam_epsilon)
         
     def setup_scheduler(self):
-        """Setup learning rate scheduler"""
+        """Setup learning rate scheduler with warmup and plateau detection"""
         # Estimate total steps
         if hasattr(self.args, 'train_dataloader'):
             t_total = len(self.args.train_dataloader) * self.args.num_train_epochs
         else:
             t_total = self.args.num_train_epochs * 1000  # Rough estimate
         
+        # Primary scheduler: linear warmup
         self.scheduler = get_linear_schedule_with_warmup(
             self.optimizer,
             num_warmup_steps=self.args.warmup_steps,
             num_training_steps=t_total
         )
+        
+        # IMPROVEMENT #1: Secondary scheduler - reduce LR on plateau
+        self.plateau_scheduler = ReduceLROnPlateau(
+            self.optimizer,
+            mode='max',  # maximize BLEU
+            factor=0.5,  # reduce LR by half
+            patience=5,  # wait 5 epochs before reducing
+            verbose=True,
+            min_lr=1e-7
+        )
+        logger.info("Learning rate scheduler initialized with plateau detection")
     
     def compute_rewards(self, predictions, targets):
         """Compute rewards for RL training"""
@@ -213,6 +233,7 @@ class RLTrainer:
             target_mask=batch['target_mask']
         )
         
+        rl_info = None  # Initialize rl_info
         if len(outputs) == 4:  # With RL info
             loss, ce_loss, active_loss, rl_info = outputs
             
@@ -248,6 +269,17 @@ class RLTrainer:
         self.optimizer.step()
         self.scheduler.step()
         self.optimizer.zero_grad()
+        
+        # IMPROVEMENT #3: Log to TensorBoard
+        if self.writer is not None:
+            self.writer.add_scalar('Loss/train', loss.item(), step)
+            self.writer.add_scalar('Loss/ce', ce_loss.item() / active_loss.item() if active_loss.item() > 0 else 0, step)
+            self.writer.add_scalar('Learning_Rate/main', self.scheduler.get_last_lr()[0], step)
+            if rl_info:
+                self.writer.add_scalar('RL/policy_loss', rl_info.get('policy_loss', 0), step)
+                self.writer.add_scalar('RL/value_loss', rl_info.get('value_loss', 0), step)
+                self.writer.add_scalar('RL/entropy', rl_info.get('entropy', 0), step)
+                self.writer.add_scalar('RL/avg_reward', rl_info.get('avg_reward', 0), step)
         
         return {
             'loss': loss.item(),
@@ -335,14 +367,33 @@ class RLTrainer:
             'avg_reward_history': np.mean(self.reward_history[-100:]) if self.reward_history else 0.0
         }
         
-        # Check for improvement
-        if metrics['bleu'] > self.best_bleu:
+        # IMPROVEMENT #2: Enhanced early stopping - check both BLEU and loss
+        bleu_improved = metrics['bleu'] > self.best_bleu
+        loss_improved = eval_loss < self.best_loss
+        
+        if bleu_improved:
             self.best_bleu = metrics['bleu']
             self.patience = 0
             result['is_best'] = True
+            logger.info(f"New best BLEU: {self.best_bleu:.4f}")
+        elif loss_improved:
+            self.best_loss = eval_loss
+            self.patience = 0
+            result['is_best'] = False
+            logger.info(f"New best loss: {self.best_loss:.4f} (BLEU didn't improve)")
         else:
             self.patience += 1
             result['is_best'] = False
+        
+        # IMPROVEMENT #1: Step the plateau scheduler
+        self.plateau_scheduler.step(metrics['bleu'])
+        
+        # IMPROVEMENT #3: Log to TensorBoard
+        if self.writer is not None:
+            self.writer.add_scalar('Loss/eval', eval_loss, epoch)
+            self.writer.add_scalar('BLEU/eval', metrics['bleu'], epoch)
+            self.writer.add_scalar('ExactMatch/eval', metrics['exact_match'], epoch)
+            self.writer.add_scalar('Patience/early_stopping', self.patience, epoch)
         
         logger.info(f"Evaluation Results - Loss: {eval_loss:.4f}, "
                    f"BLEU: {metrics['bleu']:.4f}, "
@@ -358,17 +409,41 @@ class RLTrainer:
         logger.debug(f"Exact match rate: {metrics['exact_match']:.6f}")
         logger.debug(f"Average reward (last 100): {result['avg_reward_history']:.6f}")
         logger.debug(f"Best BLEU so far: {self.best_bleu:.6f}")
+        logger.debug(f"Best loss so far: {self.best_loss:.6f}")
         logger.debug(f"Is best model: {result['is_best']}")
         logger.debug(f"Patience counter: {self.patience}/{self.max_patience}")
         logger.debug("="*80)
         
         return result
     
-    def save_model(self, output_dir, epoch, is_best=False):
-        """Save model checkpoint"""
+    def save_model_improved(self, output_dir, epoch, is_best=False):
+        """
+        Save model checkpoint with improved management
+        
+        Improvements:
+        - Keeps top-3 best checkpoints by BLEU score
+        - Keeps only last 5 epoch checkpoints
+        - Creates backup before overwriting
+        - Validates saved checkpoint
+        """
+        import shutil
+        
         # Create output directory
         if is_best:
-            checkpoint_dir = os.path.join(output_dir, 'checkpoint-best-bleu')
+            # Include BLEU score in checkpoint name
+            bleu_score = self.best_bleu
+            checkpoint_dir = os.path.join(
+                output_dir, 
+                f'checkpoint-best-bleu-{bleu_score:.4f}'
+            )
+            
+            # Create backup of previous best if overwriting
+            if os.path.exists(checkpoint_dir):
+                backup_dir = checkpoint_dir + '.backup'
+                if os.path.exists(backup_dir):
+                    shutil.rmtree(backup_dir)
+                logger.info(f"Creating backup: {backup_dir}")
+                shutil.copytree(checkpoint_dir, backup_dir)
         else:
             checkpoint_dir = os.path.join(output_dir, f'checkpoint-epoch-{epoch}')
         
@@ -376,8 +451,18 @@ class RLTrainer:
         
         # Save model
         model_to_save = self.model.module if hasattr(self.model, 'module') else self.model
+        model_path = os.path.join(checkpoint_dir, 'pytorch_model.bin')
         
-        torch.save(model_to_save.state_dict(), os.path.join(checkpoint_dir, 'pytorch_model.bin'))
+        try:
+            torch.save(model_to_save.state_dict(), model_path)
+            
+            # Validate saved model
+            test_load = torch.load(model_path, map_location='cpu')
+            logger.debug(f"Checkpoint validation: SUCCESS ({len(test_load)} keys)")
+            del test_load
+        except Exception as e:
+            logger.error(f"Failed to save/validate checkpoint: {e}")
+            raise
         
         # Save args (remove unpicklable objects)
         args_to_save = argparse.Namespace(**vars(self.args))
@@ -392,7 +477,61 @@ class RLTrainer:
         # Save config
         self.config.save_pretrained(checkpoint_dir)
         
-        logger.info(f"Model saved to {checkpoint_dir}")
+        # Get checkpoint size
+        checkpoint_size = sum(
+            os.path.getsize(os.path.join(checkpoint_dir, f)) 
+            for f in os.listdir(checkpoint_dir) 
+            if os.path.isfile(os.path.join(checkpoint_dir, f))
+        ) / (1024 * 1024)  # MB
+        
+        logger.info(f"Model saved to {checkpoint_dir} ({checkpoint_size:.1f} MB)")
+        
+        # Cleanup old checkpoints
+        if is_best:
+            # Keep only top-3 best checkpoints
+            best_checkpoints = []
+            for d in os.listdir(output_dir):
+                if d.startswith('checkpoint-best-bleu-') and not d.endswith('.backup'):
+                    try:
+                        bleu = float(d.split('-')[-1])
+                        best_checkpoints.append((bleu, d))
+                    except ValueError:
+                        continue
+            
+            # Sort by BLEU (ascending)
+            best_checkpoints.sort(key=lambda x: x[0])
+            
+            # Remove lowest BLEU checkpoints if more than 3
+            while len(best_checkpoints) > 3:
+                _, checkpoint_to_remove = best_checkpoints.pop(0)
+                path_to_remove = os.path.join(output_dir, checkpoint_to_remove)
+                logger.info(f"Removing old best checkpoint: {checkpoint_to_remove}")
+                shutil.rmtree(path_to_remove)
+                
+                # Also remove backup if exists
+                backup_path = path_to_remove + '.backup'
+                if os.path.exists(backup_path):
+                    shutil.rmtree(backup_path)
+        else:
+            # Keep only last 5 epoch checkpoints
+            epoch_checkpoints = []
+            for d in os.listdir(output_dir):
+                if d.startswith('checkpoint-epoch-'):
+                    try:
+                        epoch_num = int(d.split('-')[-1])
+                        epoch_checkpoints.append((epoch_num, d))
+                    except ValueError:
+                        continue
+            
+            # Sort by epoch (ascending)
+            epoch_checkpoints.sort(key=lambda x: x[0])
+            
+            # Remove old epoch checkpoints if more than 5
+            while len(epoch_checkpoints) > 5:
+                _, checkpoint_to_remove = epoch_checkpoints.pop(0)
+                path_to_remove = os.path.join(output_dir, checkpoint_to_remove)
+                logger.info(f"Removing old epoch checkpoint: {checkpoint_to_remove}")
+                shutil.rmtree(path_to_remove)
         
         return checkpoint_dir
 
