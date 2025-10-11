@@ -1,15 +1,15 @@
-# RL-Enhanced GraphCodeBERT - Medium Dataset Full Training
-# This script trains on the medium dataset (52,364 examples) with 2 epochs
+# Run: .\train_medium_full.ps1 -SkipConfirmation
+# Run with custom epochs: .\train_medium_full.ps1 -NumEpochs 100 -SkipConfirmation
 
 param(
     [Parameter(Mandatory=$false)]
-    [int]$BatchSize = 16,
+    [int]$BatchSize = 64,
     
     [Parameter(Mandatory=$false)]
-    [int]$EvalBatchSize = 16,
+    [int]$EvalBatchSize = 64,
     
     [Parameter(Mandatory=$false)]
-    [int]$NumEpochs = 100,
+    [int]$NumEpochs = 10,
     
     [Parameter(Mandatory=$false)]
     [switch]$SkipConfirmation
@@ -112,9 +112,12 @@ $env:TERM = "xterm"
     --beam_size 10 `
     --train_batch_size $BatchSize `
     --eval_batch_size $EvalBatchSize `
-    --num_workers 6 `
+    --num_workers 4 `
     --learning_rate 5e-5 `
+    --weight_decay 0.01 `
     --rl_learning_rate 1e-5 `
+    --gradient_accumulation_steps 4 `
+    --fp16 `
     --num_train_epochs $NumEpochs `
     --rl_start_epoch 1 `
     --warmup_steps 1000 `

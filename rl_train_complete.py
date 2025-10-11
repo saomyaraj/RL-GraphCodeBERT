@@ -112,6 +112,17 @@ class RLTrainer:
         self.writer = SummaryWriter(log_dir=args.output_dir) if hasattr(args, 'output_dir') else None
         logger.info(f"TensorBoard logging enabled: {self.writer is not None}")
         
+        # Mixed precision training
+        self.use_amp = getattr(args, 'fp16', False) and torch.cuda.is_available()
+        self.scaler = torch.amp.GradScaler('cuda') if self.use_amp else None
+        if self.use_amp:
+            logger.info("Mixed precision (AMP) training enabled - using FP16")
+        
+        # Gradient accumulation
+        self.gradient_accumulation_steps = getattr(args, 'gradient_accumulation_steps', 1)
+        if self.gradient_accumulation_steps > 1:
+            logger.info(f"Gradient accumulation enabled: {self.gradient_accumulation_steps} steps")
+        
         # Setup optimizers
         self.setup_optimizers()
         
@@ -223,31 +234,35 @@ class RLTrainer:
         else:
             self.model.use_rl = use_rl
         
-        # Forward pass
-        outputs = self.model(
-            source_ids=batch['source_ids'],
-            source_mask=batch['source_mask'],
-            position_idx=batch['position_idx'],
-            attn_mask=batch['attn_mask'],
-            target_ids=batch['target_ids'],
-            target_mask=batch['target_mask']
-        )
-        
-        rl_info = None  # Initialize rl_info
-        if len(outputs) == 4:  # With RL info
-            loss, ce_loss, active_loss, rl_info = outputs
+        # Mixed precision forward pass
+        with torch.amp.autocast('cuda', enabled=self.use_amp):
+            outputs = self.model(
+                source_ids=batch['source_ids'],
+                source_mask=batch['source_mask'],
+                position_idx=batch['position_idx'],
+                attn_mask=batch['attn_mask'],
+                target_ids=batch['target_ids'],
+                target_mask=batch['target_mask']
+            )
             
-            # Log RL metrics
-            if rl_info and step % 10 == 0:
-                logger.info(f"Step {step} - RL Metrics: "
-                          f"Policy Loss: {rl_info.get('policy_loss', 0):.4f}, "
-                          f"Value Loss: {rl_info.get('value_loss', 0):.4f}, "
-                          f"Entropy: {rl_info.get('entropy', 0):.4f}, "
-                          f"Avg Reward: {rl_info.get('avg_reward', 0):.4f}")
+            rl_info = None  # Initialize rl_info
+            if len(outputs) == 4:  # With RL info
+                loss, ce_loss, active_loss, rl_info = outputs
                 
-                self.reward_history.append(rl_info.get('avg_reward', 0))
-        else:
-            loss, ce_loss, active_loss = outputs
+                # Log RL metrics
+                if rl_info and step % 10 == 0:
+                    logger.info(f"Step {step} - RL Metrics: "
+                              f"Policy Loss: {rl_info.get('policy_loss', 0):.4f}, "
+                              f"Value Loss: {rl_info.get('value_loss', 0):.4f}, "
+                              f"Entropy: {rl_info.get('entropy', 0):.4f}, "
+                              f"Avg Reward: {rl_info.get('avg_reward', 0):.4f}")
+                    
+                    self.reward_history.append(rl_info.get('avg_reward', 0))
+            else:
+                loss, ce_loss, active_loss = outputs
+            
+            # Scale loss for gradient accumulation
+            loss = loss / self.gradient_accumulation_steps
         
         # Check for NaN/Inf
         if torch.isnan(loss) or torch.isinf(loss):
@@ -259,20 +274,33 @@ class RLTrainer:
                 'use_rl': use_rl
             }
         
-        # Backward pass
-        loss.backward()
+        # Backward pass with mixed precision
+        if self.use_amp:
+            self.scaler.scale(loss).backward()
+        else:
+            loss.backward()
         
-        # Gradient clipping
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.max_grad_norm)
-        
-        # Optimizer step
-        self.optimizer.step()
-        self.scheduler.step()
-        self.optimizer.zero_grad()
+        # Only update weights after accumulation steps
+        if (step + 1) % self.gradient_accumulation_steps == 0:
+            # Gradient clipping
+            if self.use_amp:
+                self.scaler.unscale_(self.optimizer)
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.max_grad_norm)
+            
+            # Optimizer step
+            if self.use_amp:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
+            
+            self.scheduler.step()
+            self.optimizer.zero_grad()
         
         # IMPROVEMENT #3: Log to TensorBoard
         if self.writer is not None:
-            self.writer.add_scalar('Loss/train', loss.item(), step)
+            actual_loss = loss.item() * self.gradient_accumulation_steps  # Unscale for logging
+            self.writer.add_scalar('Loss/train', actual_loss, step)
             self.writer.add_scalar('Loss/ce', ce_loss.item() / active_loss.item() if active_loss.item() > 0 else 0, step)
             self.writer.add_scalar('Learning_Rate/main', self.scheduler.get_last_lr()[0], step)
             if rl_info:
@@ -282,7 +310,7 @@ class RLTrainer:
                 self.writer.add_scalar('RL/avg_reward', rl_info.get('avg_reward', 0), step)
         
         return {
-            'loss': loss.item(),
+            'loss': loss.item() * self.gradient_accumulation_steps,  # Return unscaled loss
             'ce_loss': ce_loss.item() / active_loss.item() if active_loss.item() > 0 else 0,
             'lr': self.scheduler.get_last_lr()[0],
             'use_rl': use_rl
@@ -569,7 +597,7 @@ def main():
     parser.add_argument("--eval_batch_size", default=16, type=int)
     parser.add_argument("--num_workers", default=4, type=int, help="Number of data loading workers (0 = main thread, 4-8 recommended)")
     parser.add_argument("--learning_rate", default=1e-4, type=float)
-    parser.add_argument("--weight_decay", default=0.0, type=float)
+    parser.add_argument("--weight_decay", default=0.01, type=float)
     parser.add_argument("--adam_epsilon", default=1e-8, type=float)
     parser.add_argument("--max_grad_norm", default=1.0, type=float)
     parser.add_argument("--num_train_epochs", default=2, type=int)
@@ -578,6 +606,8 @@ def main():
     parser.add_argument("--eval_steps", default=1000, type=int)
     parser.add_argument("--seed", default=42, type=int)
     parser.add_argument("--early_stopping_patience", default=5, type=int)
+    parser.add_argument("--gradient_accumulation_steps", default=1, type=int, help="Accumulate gradients over N steps")
+    parser.add_argument("--fp16", action='store_true', help="Use mixed precision training (faster on modern GPUs)")
     
     # RL-specific parameters
     parser.add_argument("--use_rl", action='store_true', help="Enable RL training")
@@ -703,6 +733,13 @@ def main():
     
     model.to(device)
     
+    # Enable CUDA optimizations
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True  # Auto-tune kernel selection
+        torch.backends.cuda.matmul.allow_tf32 = True  # Use TF32 for faster matmul
+        torch.backends.cudnn.allow_tf32 = True  # Use TF32 for convolutions
+        logger.info("CUDA optimizations enabled (cuDNN benchmark, TF32)")
+    
     if args.n_gpu > 1:
         model = nn.DataParallel(model)
     
@@ -807,7 +844,7 @@ def main():
                     
                     # Save best model
                     if eval_result['is_best']:
-                        best_checkpoint = trainer.save_model(args.output_dir, epoch, is_best=True)
+                        best_checkpoint = trainer.save_model_improved(args.output_dir, epoch, is_best=True)
             
             # Calculate epoch statistics
             epoch_time = time.time() - epoch_start_time
@@ -837,7 +874,7 @@ def main():
                 logger.info("="*80)
                 
                 # Save checkpoint
-                checkpoint_dir = trainer.save_model(args.output_dir, epoch, eval_result['is_best'])
+                checkpoint_dir = trainer.save_model_improved(args.output_dir, epoch, eval_result['is_best'])
                 if eval_result['is_best']:
                     best_checkpoint = checkpoint_dir
                 

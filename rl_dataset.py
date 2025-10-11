@@ -10,9 +10,18 @@ import pickle
 import os
 import numpy as np
 import warnings
+import platform
 
 # Suppress tree-sitter deprecation warnings (using older API intentionally)
 warnings.filterwarnings('ignore', category=FutureWarning, module='tree_sitter')
+
+# On Windows, use spawn for multiprocessing to avoid pickle issues
+if platform.system() == 'Windows':
+    import multiprocessing
+    try:
+        multiprocessing.set_start_method('spawn', force=True)
+    except RuntimeError:
+        pass  # Already set
 
 from parser import DFG_python, DFG_java, DFG_ruby, DFG_go, DFG_php, DFG_javascript
 from parser import (remove_comments_and_docstrings, tree_to_token_index, 
@@ -391,14 +400,13 @@ def create_data_loader(dataset, args, mode='train'):
     
     # Optimize data loading for better GPU utilization
     # Use multiple workers for parallel data loading (CPU preprocessing)
-    # On Windows with tree_sitter, multiprocessing can cause issues
-    # Use 0 workers on Windows to avoid pickling problems
     num_workers = getattr(args, 'num_workers', 4)
     
-    # Force num_workers=0 on Windows to avoid multiprocessing issues
+    # Windows with spawn method can use workers safely
     if platform.system() == 'Windows':
-        num_workers = 0
-        logger.info(f"Windows detected: Using num_workers=0 for {mode} dataloader")
+        # Use 2 workers on Windows (spawn method is slower but safe)
+        num_workers = min(num_workers, 2)
+        logger.info(f"Windows detected: Using num_workers={num_workers} with spawn method for {mode} dataloader")
     
     data_loader = torch.utils.data.DataLoader(
         dataset,
