@@ -74,20 +74,6 @@ This prevents reward hacking where the model copies input instead of fixing bugs
 - `bleu.py` - BLEU metric computation
 - `train.ps1` / `train.sh` - Training scripts
 
-## Expected Results
-
-**Before (reward hacking):**
-
-- BLEU: 85.7%
-- Exact Match: 1.88%
-- Problem: Model copies input
-
-**After (with anti-hacking):**
-
-- BLEU: 70-80%
-- Exact Match: 40-60%
-- Improvement: Model actually fixes bugs
-
 ## Citation
 
 Based on GraphCodeBERT:
