@@ -5,3 +5,4 @@ translation/data
 results/
 __pycache__
 .venv
+Pipeline_Architecture.txt

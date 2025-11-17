@@ -1,7 +1,3 @@
-# Copyright (c) Microsoft Corporation.
-# RL-Enhanced GraphCodeBERT Dataset Utilities
-# Licensed under the MIT license.
-
 import torch
 from torch.utils.data import Dataset
 import json
@@ -12,7 +8,7 @@ import numpy as np
 import warnings
 import platform
 
-# Suppress tree-sitter deprecation warnings (using older API intentionally)
+# Suppress tree-sitter deprecation warnings
 warnings.filterwarnings('ignore', category=FutureWarning, module='tree_sitter')
 
 # On Windows, use spawn for multiprocessing to avoid pickle issues
@@ -402,11 +398,14 @@ def create_data_loader(dataset, args, mode='train'):
     # Use multiple workers for parallel data loading (CPU preprocessing)
     num_workers = getattr(args, 'num_workers', 4)
     
-    # Windows with spawn method can use workers safely
+    # Windows fix: Use 0 workers to avoid pickle issues with Trainer object
     if platform.system() == 'Windows':
-        # Use 2 workers on Windows (spawn method is slower but safe)
-        num_workers = min(num_workers, 2)
-        logger.info(f"Windows detected: Using num_workers={num_workers} with spawn method for {mode} dataloader")
+        # CRITICAL FIX: Set to 0 on Windows to avoid multiprocessing pickle errors
+        # The error occurs because the DataLoader tries to pickle objects that contain
+        # the Trainer, which has lambda functions and other unpicklable attributes
+        num_workers = 0
+        logger.info(f"Windows detected: Using num_workers={num_workers} (main thread only) for {mode} dataloader")
+        logger.info("This avoids pickle errors with multiprocessing on Windows")
     
     data_loader = torch.utils.data.DataLoader(
         dataset,

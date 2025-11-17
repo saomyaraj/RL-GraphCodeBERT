@@ -1,41 +1,16 @@
-# RL-Enhanced GraphCodeBERT
+# GraphCodeBERT for Code Refinement
 
-A fine-tuned version of GraphCodeBERT that uses Reinforcement Learning (RL) to improve contextual embedding generation for code understanding tasks.
+GraphCodeBERT with PPO reinforcement learning for bug fixing.
 
-## Architecture
-
-The core of this model enhances GraphCodeBERT by replacing its simple embedding averaging mechanism with learned policy networks.
-
-### 1. Core RL Components
-
-- **Contextual Embedding Policy**: Uses RL to learn optimal token-node interactions within the Data Flow Graph (DFG).
-- **Adaptive Attention**: Employs policy networks for dynamic, context-aware attention weighting.
-- **Cross-Modal Enhancement**: Improves the relationships between code tokens and DFG nodes.
-- **Value Function**: Provides a baseline for advantage estimation during RL training.
-
-### 2. Training Strategy
-
-- **Curriculum Learning**: The model starts with standard supervised training and gradually introduces RL after a few epochs to ensure stability.
-- **Policy Gradient**: Uses the REINFORCE algorithm to optimize policy networks based on reward signals.
-- **Multi-Component Rewards**: The reward function combines multiple metrics to guide policy learning effectively.
-
-  ```python
-  reward = bleu_score + 0.1 * exact_match + 0.05 * length_penalty
-  ```
-
-## Getting Started
+## Quick Start
 
 ### 1. Install Dependencies
 
-Install the required Python packages.
-
 ```bash
-pip install torch transformers tree-sitter==0.20.4 tree-sitter-languages>=1.10.0 datasets
+pip install -r requirements.txt
 ```
 
 ### 2. Build Parsers
-
-The project uses `tree-sitter` to parse source code.
 
 ```bash
 cd parser
@@ -43,85 +18,88 @@ python build.py
 cd ..
 ```
 
-### 3. Prepare Data
+### 3. Train
 
-The training data for the refinement task is included in the repository. If it's not already unzipped, extract it.
-
-```bash
-cd refinement
-unzip data.zip
-cd ..
-```
-
-## Training
-
-You can start training using the provided PowerShell script or by running the Python script directly.
-
-### Option 1: PowerShell Script (Windows)
-
-The script provides presets for different training durations.
+**Windows (PowerShell):**
 
 ```powershell
-# Quick test (100 samples, ~5 minutes)
-.\quick_start.ps1 -Mode quick_test
-
-# Small experiment (5,000 samples, ~2-3 hours)
-.\quick_start.ps1 -Mode small_experiment
-
-# Full training (46,680 samples, ~8-10 hours)
-.\quick_start.ps1 -Mode full_training
+.\train.ps1
 ```
 
-### Option 2: Direct Python Execution
-
-For more control, run the training script directly with your desired parameters.
+**Linux/Mac/WSL:**
 
 ```bash
-python rl_train_complete.py \
-    --model_name_or_path microsoft/graphcodebert-base \
-    --train_filename refinement/data/small/train.buggy-fixed.buggy \
-    --dev_filename refinement/data/small/valid.buggy-fixed.buggy \
-    --output_dir ./results/refinement_rl \
-    --language java \
-    --do_train --do_eval \
-    --use_rl \
-    --train_batch_size 8 \
-    --num_train_epochs 30 \
-    --rl_start_epoch 5
+chmod +x train.sh
+./train.sh
 ```
 
-### Key Training Parameters
+**Custom parameters:**
 
-- `--use_rl`: Enable RL training.
-- `--rl_start_epoch`: Epoch to activate RL (default: 5).
-- `--rl_learning_rate`: Learning rate for RL components (default: 1e-5).
-- `--rl_weight`: Weight for the RL loss component (default: 0.1).
-- `--entropy_weight`: Entropy regularization to encourage exploration (default: 0.01).
+```powershell
+# Windows
+.\train.ps1 -Dataset medium -Epochs 20 -BatchSize 64 -LearningRate 1e-5
 
-## Evaluation
+# Linux/Mac/WSL
+./train.sh medium 20 64 1e-5
+```
 
-After training, you can view the evaluation metrics saved in the output directory.
+### 4. Monitor Training
 
 ```bash
-# Linux/Mac
-cat results/refinement_rl/checkpoint-best-bleu/eval_results.json
-
-# Windows PowerShell
-Get-Content results\refinement_rl\checkpoint-best-bleu\eval_results.json
+tensorboard --logdir ./results
 ```
 
-## Key Implementation Details
+## Architecture
 
-### Data Flow Graph (DFG) Extraction
+- **Model**: GraphCodeBERT encoder-decoder
+- **RL Algorithm**: PPO (Proximal Policy Optimization)
+- **Attention**: RoPE (Rotary Position Embedding)
+- **Anti-Hacking**: Contrastive learning + multi-component rewards
 
-The system uses tree-sitter to parse source code and extract data flow information:
+### Reward Function
 
-1. Parse code into an Abstract Syntax Tree (AST).
-2. Extract variable definitions and usages.
-3. Build data flow edges between related nodes.
-4. Create a position mapping between tokens and DFG nodes.
+```python
+reward = 0.05 * BLEU + 0.50 * ExactMatch + 0.30 * EditDistance + 0.15 * AntiCopy
+```
 
-### Policy Network Forward Pass
+This prevents reward hacking where the model copies input instead of fixing bugs.
+
+## Files
+
+- `train_rl.py` - Main training script
+- `model.py` - Seq2Seq model with RL
+- `rl_trainer.py` - PPO trainer and reward computer
+- `rl_components.py` - RoPE attention and contrastive learning
+- `rl_dataset.py` - Dataset loader (Windows-compatible)
+- `bleu.py` - BLEU metric computation
+- `train.ps1` / `train.sh` - Training scripts
+
+## Expected Results
+
+**Before (reward hacking):**
+
+- BLEU: 85.7%
+- Exact Match: 1.88%
+- Problem: Model copies input
+
+**After (with anti-hacking):**
+
+- BLEU: 70-80%
+- Exact Match: 40-60%
+- Improvement: Model actually fixes bugs
+
+## Citation
+
+Based on GraphCodeBERT:
+
+```
+@article{guo2020graphcodebert,
+  title={GraphCodeBERT: Pre-training Code Representations with Data Flow},
+  author={Guo, Daya and Ren, Shuo and Lu, Shuai and Feng, Zhangyin and Tang, Duyu and Liu, Shujie and Zhou, Long and Duan, Nan and Svyatkovskiy, Alexey and Fu, Shengyu and others},
+  journal={arXiv preprint arXiv:2009.08366},
+  year={2020}
+}
+```
 
 ```text
 1. Token Attention: Learn importance weights for each token.

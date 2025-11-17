@@ -1,5 +1,4 @@
 # Copyright (c) Microsoft Corporation.
-# Complete RL-Enhanced GraphCodeBERT Training Implementation
 # Licensed under the MIT license.
 
 import argparse
@@ -24,8 +23,9 @@ from torch.optim import AdamW
 from tqdm import tqdm
 import logging
 from bleu import compute_bleu
-from rl_enhanced_model import RLEnhancedSeq2Seq
+from model import Seq2Seq
 from rl_dataset import CodeRefinementDataset, create_data_loader, evaluate_predictions
+from rl_trainer import Trainer, RewardComputer
 
 # Suppress known non-critical warnings
 warnings.filterwarnings('ignore', category=FutureWarning, module='tree_sitter')
@@ -92,7 +92,7 @@ def set_seed(seed):
         torch.cuda.manual_seed_all(seed)
 
 class RLTrainer:
-    """Complete RL Trainer for GraphCodeBERT"""
+    """Complete RL Trainer for GraphCodeBERT with PPO support"""
     
     def __init__(self, model, tokenizer, config, args):
         self.model = model
@@ -104,11 +104,11 @@ class RLTrainer:
         self.rl_start_epoch = args.rl_start_epoch
         self.reward_history = []
         self.best_bleu = 0.0
-        self.best_loss = float('inf')  # IMPROVEMENT #2: Track best loss
+        self.best_loss = float('inf')  # Track best loss
         self.patience = 0
         self.max_patience = getattr(args, 'early_stopping_patience', 5)
         
-        # IMPROVEMENT #3: Setup TensorBoard writer
+        # Setup TensorBoard writer
         self.writer = SummaryWriter(log_dir=args.output_dir) if hasattr(args, 'output_dir') else None
         logger.info(f"TensorBoard logging enabled: {self.writer is not None}")
         
@@ -128,6 +128,32 @@ class RLTrainer:
         
         # Setup scheduler
         self.setup_scheduler()
+        
+        # Initialize PPO trainer
+        ppo_config = {
+            'ppo_clip_ratio': getattr(args, 'ppo_clip_ratio', 0.2),
+            'ppo_value_coef': getattr(args, 'ppo_value_coef', 0.5),
+            'ppo_entropy_coef': getattr(args, 'ppo_entropy_coef', 0.01),
+            'max_grad_norm': args.max_grad_norm,
+            'ppo_epochs': getattr(args, 'ppo_epochs', 4),
+            'gae_lambda': getattr(args, 'gae_lambda', 0.95),
+            'gamma': getattr(args, 'gamma', 0.99),
+        }
+        self.ppo_trainer = Trainer(model, ppo_config)
+        logger.info(f"PPO trainer initialized with config: {ppo_config}")
+        
+        reward_config = {
+            'reward_weight_bleu': getattr(args, 'reward_weight_bleu', 0.05),
+            'reward_weight_em': getattr(args, 'reward_weight_em', 0.50),
+            'reward_weight_edit': getattr(args, 'reward_weight_edit', 0.30),
+            'reward_weight_anticopy': getattr(args, 'reward_weight_anticopy', 0.15),
+        }
+        self.reward_computer = RewardComputer(tokenizer, reward_config)
+        logger.info(f"Advanced reward computer initialized")
+        logger.info(f"Reward weights: BLEU={reward_config['reward_weight_bleu']:.0%}, "
+                   f"EM={reward_config['reward_weight_em']:.0%}, "
+                   f"Edit={reward_config['reward_weight_edit']:.0%}, "
+                   f"AntiCopy={reward_config['reward_weight_anticopy']:.0%}")
 
         
     def setup_optimizers(self):
@@ -218,7 +244,7 @@ class RLTrainer:
         return torch.tensor(rewards, dtype=torch.float32, device=self.args.device)
     
     def train_step(self, batch, epoch, step):
-        """Single training step with RL enhancement"""
+        """Single training step with PPO-enhanced RL"""
         self.model.train()
         
         # Move batch to device
@@ -245,18 +271,27 @@ class RLTrainer:
                 target_mask=batch['target_mask']
             )
             
-            rl_info = None  # Initialize rl_info
+            rl_info = {}  # Initialize rl_info
             if len(outputs) == 4:  # With RL info
                 loss, ce_loss, active_loss, rl_info = outputs
                 
-                # Log RL metrics
+                # Log comprehensive RL metrics (including contrastive learning)
                 if rl_info and step % 10 == 0:
-                    logger.info(f"Step {step} - RL Metrics: "
-                              f"Policy Loss: {rl_info.get('policy_loss', 0):.4f}, "
-                              f"Value Loss: {rl_info.get('value_loss', 0):.4f}, "
-                              f"Entropy: {rl_info.get('entropy', 0):.4f}, "
-                              f"Avg Reward: {rl_info.get('avg_reward', 0):.4f}")
+                    metrics_str = f"Step {step} - RL Metrics: "
+                    if 'policy_loss' in rl_info:
+                        metrics_str += f"Policy Loss: {rl_info['policy_loss']:.4f}, "
+                    if 'value_loss' in rl_info:
+                        metrics_str += f"Value Loss: {rl_info['value_loss']:.4f}, "
+                    if 'entropy' in rl_info:
+                        metrics_str += f"Entropy: {rl_info['entropy']:.4f}, "
+                    if 'avg_reward' in rl_info:
+                        metrics_str += f"Avg Reward: {rl_info['avg_reward']:.4f}, "
+                    if 'contrastive_loss' in rl_info:
+                        metrics_str += f"Contrastive: {rl_info['contrastive_loss']:.4f}, "
+                    if 'contrastive_accuracy' in rl_info:
+                        metrics_str += f"Contrast Acc: {rl_info['contrastive_accuracy']:.4f}"
                     
+                    logger.info(metrics_str)
                     self.reward_history.append(rl_info.get('avg_reward', 0))
             else:
                 loss, ce_loss, active_loss = outputs
@@ -297,23 +332,40 @@ class RLTrainer:
             self.scheduler.step()
             self.optimizer.zero_grad()
         
-        # IMPROVEMENT #3: Log to TensorBoard
+        # Log to TensorBoard with comprehensive metrics
         if self.writer is not None:
             actual_loss = loss.item() * self.gradient_accumulation_steps  # Unscale for logging
             self.writer.add_scalar('Loss/train', actual_loss, step)
             self.writer.add_scalar('Loss/ce', ce_loss.item() / active_loss.item() if active_loss.item() > 0 else 0, step)
             self.writer.add_scalar('Learning_Rate/main', self.scheduler.get_last_lr()[0], step)
+            
             if rl_info:
-                self.writer.add_scalar('RL/policy_loss', rl_info.get('policy_loss', 0), step)
-                self.writer.add_scalar('RL/value_loss', rl_info.get('value_loss', 0), step)
-                self.writer.add_scalar('RL/entropy', rl_info.get('entropy', 0), step)
-                self.writer.add_scalar('RL/avg_reward', rl_info.get('avg_reward', 0), step)
+                # Standard RL metrics
+                if 'policy_loss' in rl_info:
+                    self.writer.add_scalar('RL/policy_loss', rl_info['policy_loss'], step)
+                if 'value_loss' in rl_info:
+                    self.writer.add_scalar('RL/value_loss', rl_info['value_loss'], step)
+                if 'entropy' in rl_info:
+                    self.writer.add_scalar('RL/entropy', rl_info['entropy'], step)
+                if 'avg_reward' in rl_info:
+                    self.writer.add_scalar('RL/avg_reward', rl_info['avg_reward'], step)
+                
+                # Contrastive learning metrics
+                if 'contrastive_loss' in rl_info:
+                    self.writer.add_scalar('Contrastive/loss', rl_info['contrastive_loss'], step)
+                if 'contrastive_accuracy' in rl_info:
+                    self.writer.add_scalar('Contrastive/accuracy', rl_info['contrastive_accuracy'], step)
+                if 'avg_pred_fixed_similarity' in rl_info:
+                    self.writer.add_scalar('Contrastive/pred_fixed_sim', rl_info['avg_pred_fixed_similarity'], step)
+                if 'avg_pred_buggy_similarity' in rl_info:
+                    self.writer.add_scalar('Contrastive/pred_buggy_sim', rl_info['avg_pred_buggy_similarity'], step)
         
         return {
             'loss': loss.item() * self.gradient_accumulation_steps,  # Return unscaled loss
             'ce_loss': ce_loss.item() / active_loss.item() if active_loss.item() > 0 else 0,
             'lr': self.scheduler.get_last_lr()[0],
-            'use_rl': use_rl
+            'use_rl': use_rl,
+            'rl_info': rl_info
         }
     
     def evaluate(self, eval_dataloader, epoch):
@@ -615,6 +667,22 @@ def main():
     parser.add_argument("--rl_weight", default=0.1, type=float)
     parser.add_argument("--rl_start_epoch", default=2, type=int)
     parser.add_argument("--entropy_weight", default=0.01, type=float)
+    parser.add_argument("--contrastive_weight", default=0.1, type=float, help="Weight for contrastive learning loss")
+    
+    # PPO-specific parameters
+    parser.add_argument("--use_ppo", action='store_true', default=True, help="Use PPO instead of REINFORCE")
+    parser.add_argument("--ppo_clip_ratio", default=0.2, type=float, help="PPO clip ratio (epsilon)")
+    parser.add_argument("--ppo_value_coef", default=0.5, type=float, help="PPO value function coefficient")
+    parser.add_argument("--ppo_entropy_coef", default=0.01, type=float, help="PPO entropy bonus coefficient")
+    parser.add_argument("--ppo_epochs", default=4, type=int, help="Number of PPO epochs per batch")
+    parser.add_argument("--gae_lambda", default=0.95, type=float, help="GAE lambda for advantage estimation")
+    parser.add_argument("--gamma", default=0.99, type=float, help="Discount factor for returns")
+    
+    # Advanced reward weights (anti-reward-hacking)
+    parser.add_argument("--reward_weight_bleu", default=0.05, type=float, help="Weight for BLEU in reward (reduced)")
+    parser.add_argument("--reward_weight_em", default=0.50, type=float, help="Weight for exact match in reward (increased)")
+    parser.add_argument("--reward_weight_edit", default=0.30, type=float, help="Weight for edit distance in reward (new)")
+    parser.add_argument("--reward_weight_anticopy", default=0.15, type=float, help="Weight for anti-copy penalty in reward (new)")
     
     args = parser.parse_args()
     
@@ -710,16 +778,23 @@ def main():
     )
     decoder = nn.TransformerDecoder(decoder_layer, num_layers=6)
     
-    # RL configuration
+    # RL configuration with PPO and contrastive learning
     rl_config = {
         'use_rl': args.use_rl,
+        'use_ppo': args.use_ppo,
         'rl_weight': args.rl_weight,
         'entropy_weight': args.entropy_weight,
+        'contrastive_weight': args.contrastive_weight,
         'max_buffer_size': 1000
     }
     
-    # Create RL-enhanced model
-    model = RLEnhancedSeq2Seq(
+    logger.info("RL Configuration:")
+    logger.info(f"  Use RL: {rl_config['use_rl']}")
+    logger.info(f"  Use PPO: {rl_config['use_ppo']}")
+    logger.info(f"  RL Weight: {rl_config['rl_weight']}")
+    logger.info(f"  Contrastive Weight: {rl_config['contrastive_weight']}")
+    
+    model = Seq2Seq(
         encoder=encoder,
         decoder=decoder,
         config=config,

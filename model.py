@@ -1,5 +1,4 @@
 # Copyright (c) Microsoft Corporation.
-# Enhanced with Reinforcement Learning for better contextual embeddings
 # Licensed under the MIT license.
 
 import torch
@@ -10,152 +9,22 @@ import numpy as np
 import copy
 from typing import Optional, Tuple, List
 import math
+import logging
 
-class ContextualEmbeddingPolicy(nn.Module):
-    """
-    RL Policy for learning better contextual embeddings in GraphCodeBERT.
-    This module learns to adaptively weight and combine token-node interactions.
-    """
-    def __init__(self, config, embedding_dim=768):
-        super().__init__()
-        self.config = config
-        self.embedding_dim = embedding_dim
-        
-        # Policy networks for contextual embedding generation
-        self.token_attention_policy = nn.Sequential(
-            nn.Linear(embedding_dim, embedding_dim // 2),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(embedding_dim // 2, embedding_dim // 4),
-            nn.ReLU(),
-            nn.Linear(embedding_dim // 4, 1),
-            nn.Sigmoid()
-        )
-        
-        self.node_attention_policy = nn.Sequential(
-            nn.Linear(embedding_dim, embedding_dim // 2),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(embedding_dim // 2, embedding_dim // 4),
-            nn.ReLU(),
-            nn.Linear(embedding_dim // 4, 1),
-            nn.Sigmoid()
-        )
-        
-        # Cross-attention policy for token-node interactions
-        self.cross_attention_policy = nn.MultiheadAttention(
-            embed_dim=embedding_dim,
-            num_heads=8,
-            dropout=0.1,
-            batch_first=True
-        )
-        
-        # Adaptive weighting network
-        self.adaptive_weights = nn.Sequential(
-            nn.Linear(embedding_dim * 2, embedding_dim),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(embedding_dim, 3),  # 3 components: token, node, cross
-            nn.Softmax(dim=-1)
-        )
-        
-        # Value function for RL training
-        self.value_function = nn.Sequential(
-            nn.Linear(embedding_dim, embedding_dim // 2),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(embedding_dim // 2, 1)
-        )
-        
-    def forward(self, token_embeddings, node_embeddings, mask=None):
-        """
-        Forward pass that generates contextual embeddings using RL policy
-        
-        Args:
-            token_embeddings: Token embeddings [batch_size, seq_len, embed_dim]
-            node_embeddings: Node embeddings [batch_size, num_nodes, embed_dim]
-            mask: Attention mask
-            
-        Returns:
-            enhanced_embeddings: RL-enhanced contextual embeddings
-            policy_info: Information for RL training
-        """
-        batch_size, seq_len, embed_dim = token_embeddings.shape
-        num_nodes = node_embeddings.shape[1]
-        
-        # Generate attention weights using policy networks
-        token_attention = self.token_attention_policy(token_embeddings)  # [B, S, 1]
-        node_attention = self.node_attention_policy(node_embeddings)     # [B, N, 1]
-        
-        # Apply attention to embeddings
-        attended_tokens = token_embeddings * token_attention
-        attended_nodes = node_embeddings * node_attention
-        
-        # Cross-attention between tokens and nodes
-        if num_nodes > 0:
-            # Prepare attention mask for multi-head attention
-            # PyTorch MultiheadAttention expects 2D [seq_len, seq_len] or 3D [batch_size * num_heads, seq_len, seq_len]
-            # For cross-attention: [tgt_len, src_len] or [batch_size * num_heads, tgt_len, src_len]
-            attn_mask_for_mha = None
-            if mask is not None and mask.dim() >= 2:
-                # Get the number of heads from cross_attention_policy
-                num_heads = self.cross_attention_policy.num_heads
-                
-                # If mask is [B, S, N], we need to expand it to [B*num_heads, S, N]
-                if mask.dim() == 3:
-                    # mask: [B, S, N] -> [B, num_heads, S, N] -> [B*num_heads, S, N]
-                    attn_mask_for_mha = mask.unsqueeze(1).expand(batch_size, num_heads, seq_len, num_nodes)
-                    attn_mask_for_mha = attn_mask_for_mha.reshape(batch_size * num_heads, seq_len, num_nodes)
-                elif mask.dim() == 2:
-                    # mask: [S, N] -> [B*num_heads, S, N]
-                    attn_mask_for_mha = mask.unsqueeze(0).expand(batch_size * num_heads, seq_len, num_nodes)
-            
-            cross_attended, cross_attention_weights = self.cross_attention_policy(
-                query=attended_tokens,
-                key=attended_nodes,
-                value=attended_nodes,
-                attn_mask=attn_mask_for_mha
-            )
-        else:
-            cross_attended = torch.zeros_like(attended_tokens)
-            cross_attention_weights = None
-        
-        # Adaptive combination of components
-        combined_features = torch.cat([
-            attended_tokens.mean(dim=1),  # Global token representation
-            attended_nodes.mean(dim=1) if num_nodes > 0 else torch.zeros(batch_size, embed_dim, device=token_embeddings.device)
-        ], dim=-1)
-        
-        adaptive_weights = self.adaptive_weights(combined_features)  # [B, 3]
-        
-        # Combine embeddings based on learned weights
-        enhanced_embeddings = (
-            adaptive_weights[:, 0:1].unsqueeze(1) * attended_tokens +
-            adaptive_weights[:, 1:2].unsqueeze(1) * (cross_attended if num_nodes > 0 else torch.zeros_like(attended_tokens)) +
-            adaptive_weights[:, 2:3].unsqueeze(1) * attended_tokens  # Residual connection
-        )
-        
-        # Value estimation for RL
-        state_values = self.value_function(enhanced_embeddings.mean(dim=1))
-        
-        policy_info = {
-            'token_attention': token_attention,
-            'node_attention': node_attention,
-            'adaptive_weights': adaptive_weights,
-            'cross_attention_weights': cross_attention_weights,
-            'state_values': state_values
-        }
-        
-        return enhanced_embeddings, policy_info
+logger = logging.getLogger(__name__)
+
+from rl_components import (
+    ContextualPolicy, 
+    ContrastiveLearningHead
+)
 
 
-class RLEnhancedSeq2Seq(nn.Module):
-    """
-    GraphCodeBERT enhanced with Reinforcement Learning for better contextual embeddings
-    """
+class Seq2Seq(nn.Module):
+    """GraphCodeBERT Seq2Seq with RL"""
+    
     def __init__(self, encoder, decoder, config, beam_size=None, max_length=None, 
                  sos_id=None, eos_id=None, pad_id=None, rl_config=None):
-        super(RLEnhancedSeq2Seq, self).__init__()
+        super(Seq2Seq, self).__init__()
         self.encoder = encoder
         self.decoder = decoder
         self.config = config
@@ -174,13 +43,20 @@ class RLEnhancedSeq2Seq(nn.Module):
         # RL components
         self.rl_config = rl_config or {}
         self.use_rl = self.rl_config.get('use_rl', True)
+        self.use_ppo = self.rl_config.get('use_ppo', True)
         self.rl_weight = self.rl_config.get('rl_weight', 0.1)
         self.entropy_weight = self.rl_config.get('entropy_weight', 0.01)
+        self.contrastive_weight = self.rl_config.get('contrastive_weight', 0.1)
         
-        # RL Policy for contextual embeddings
-        self.contextual_policy = ContextualEmbeddingPolicy(config)
+        self.contextual_policy = ContextualPolicy(config)
         
-        # Experience buffer for RL training
+        self.contrastive_head = ContrastiveLearningHead(
+            hidden_size=config.hidden_size,
+            projection_dim=256,
+            temperature=0.07
+        )
+        
+        # Experience buffer for RL training (used by PPO)
         self.experience_buffer = []
         self.max_buffer_size = self.rl_config.get('max_buffer_size', 1000)
         
@@ -298,7 +174,8 @@ class RLEnhancedSeq2Seq(nn.Module):
         return enhanced_embeddings, policy_info
     
     def forward(self, source_ids, source_mask, position_idx, attn_mask, 
-                target_ids=None, target_mask=None, args=None, bleu_scores=None):
+                target_ids=None, target_mask=None, args=None, bleu_scores=None,
+                source_embeddings=None):  # Added for contrastive learning
         
         # Generate enhanced embeddings
         inputs_embeddings, policy_info = self.enhanced_embedding_generation(
@@ -340,6 +217,9 @@ class RLEnhancedSeq2Seq(nn.Module):
             
             total_loss = ce_loss
             
+            # Initialize RL info dictionary
+            rl_info = {}
+            
             # Add RL loss if enabled
             if self.use_rl and self.training and policy_info:
                 # Sample predictions for reward computation
@@ -351,9 +231,37 @@ class RLEnhancedSeq2Seq(nn.Module):
                 else:
                     rewards = self.compute_reward(preds, target_ids)
                 
+                # Use PPO-compatible policy info
                 rl_loss, rl_info = self.compute_policy_loss(policy_info, rewards)
                 total_loss = total_loss + self.rl_weight * rl_loss
+            
+            # Add contrastive loss if enabled
+            if self.training and source_embeddings is not None:
+                # Get embeddings for contrastive learning
+                buggy_emb = encoder_output.mean(dim=0)  # [batch_size, hidden_size]
                 
+                # Get target embeddings
+                target_outputs = self.encoder(
+                    input_ids=target_ids,
+                    attention_mask=target_mask
+                )
+                fixed_emb = target_outputs[0].mean(dim=1)  # [batch_size, hidden_size]
+                
+                # Use current prediction embeddings
+                pred_emb = hidden_states.mean(dim=1)  # [batch_size, hidden_size]
+                
+                # Compute contrastive loss
+                contrastive_loss, contrastive_info = self.contrastive_head(
+                    buggy_emb, fixed_emb, pred_emb
+                )
+                
+                total_loss = total_loss + self.contrastive_weight * contrastive_loss
+                
+                # Merge contrastive info into rl_info
+                rl_info.update(contrastive_info)
+            
+            # Return with RL info if available
+            if rl_info:
                 return total_loss, ce_loss * active_loss.sum(), active_loss.sum(), rl_info
             
             return total_loss, ce_loss * active_loss.sum(), active_loss.sum()
