@@ -4,6 +4,7 @@
 import argparse
 import os
 import sys
+import re
 import torch
 import torch.nn as nn
 import numpy as np
@@ -12,6 +13,7 @@ import json
 import time
 import math
 import warnings
+import shutil
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from torch.optim.lr_scheduler import ReduceLROnPlateau
@@ -33,6 +35,84 @@ warnings.filterwarnings('ignore', category=FutureWarning, module='transformers.t
 
 # Logger will be configured in main() to support file logging
 logger = logging.getLogger(__name__)
+
+# =============================================================================
+# CENTRALIZED HYPERPARAMETERS CONFIGURATION
+# =============================================================================
+
+class TrainingConfig:
+    """Centralized configuration for all hyperparameters"""
+    
+    # =========================================================================
+    # LEARNING RATES
+    # =========================================================================
+    LEARNING_RATE = 2e-5              # Main learning rate
+    RL_LEARNING_RATE = 2e-5           # RL component learning rate
+    WARMUP_STEPS = 500                # Warmup steps
+    
+    # =========================================================================
+    # TRAINING PARAMETERS
+    # =========================================================================
+    TRAIN_BATCH_SIZE = 64             # Training batch size
+    EVAL_BATCH_SIZE = 64              # Evaluation batch size
+    NUM_TRAIN_EPOCHS = 15             # Total training epochs
+    GRADIENT_ACCUMULATION_STEPS = 4   # Gradient accumulation steps
+    MAX_GRAD_NORM = 1.0               # Gradient clipping threshold
+    EARLY_STOPPING_PATIENCE = 10      # Early stopping patience
+    
+    # =========================================================================
+    # RL PARAMETERS
+    # =========================================================================
+    RL_START_EPOCH = 5                # Epoch to start RL training
+    RL_WEIGHT = 0.1                   # Weight for RL loss
+    ENTROPY_WEIGHT = 0.01             # Entropy bonus weight
+    CONTRASTIVE_WEIGHT = 0.1          # Contrastive learning weight
+    
+    # =========================================================================
+    # PPO PARAMETERS
+    # =========================================================================
+    PPO_CLIP_RATIO = 0.2              # PPO clipping epsilon
+    PPO_VALUE_COEF = 0.5              # Value function coefficient
+    PPO_ENTROPY_COEF = 0.01           # Entropy bonus coefficient
+    PPO_EPOCHS = 4                    # PPO optimization epochs
+    GAE_LAMBDA = 0.95                 # GAE lambda
+    GAMMA = 0.95                      # Discount factor
+    
+    # =========================================================================
+    # REWARD WEIGHTS (Anti-Reward-Hacking)
+    # CRITICAL: These weights prevent the model from copying input
+    # =========================================================================
+    REWARD_WEIGHT_BLEU = 0.03         # BLEU similarity
+    REWARD_WEIGHT_EM = 0.60           # Exact Match
+    REWARD_WEIGHT_EDIT = 0.25         # Edit distance
+    REWARD_WEIGHT_ANTICOPY = 0.12     # Anti-copy penalty
+    
+    # Weights must sum to 1.0 for balanced rewards
+    @classmethod
+    def validate_reward_weights(cls):
+        total = (cls.REWARD_WEIGHT_BLEU + cls.REWARD_WEIGHT_EM + 
+                cls.REWARD_WEIGHT_EDIT + cls.REWARD_WEIGHT_ANTICOPY)
+        assert abs(total - 1.0) < 0.01, f"Reward weights must sum to 1.0, got {total}"
+    
+    # =========================================================================
+    # MODEL PARAMETERS
+    # =========================================================================
+    MAX_SOURCE_LENGTH = 320           # Max source code length
+    MAX_TARGET_LENGTH = 256           # Max target code length
+    DATA_FLOW_LENGTH = 64             # Data flow graph length
+    BEAM_SIZE = 10                    # Beam search size
+    
+    # =========================================================================
+    # OTHER PARAMETERS
+    # =========================================================================
+    SEED = 42                         # Random seed
+    NUM_WORKERS = 0                   # DataLoader workers
+    WEIGHT_DECAY = 0.01               # Weight decay
+    ADAM_EPSILON = 1e-8               # Adam epsilon
+    FP16 = True                       # Mixed precision training
+
+# Validate configuration on import
+TrainingConfig.validate_reward_weights()
 
 def setup_logging(log_file=None):
     """
@@ -506,8 +586,6 @@ class RLTrainer:
         - Creates backup before overwriting
         - Validates saved checkpoint
         """
-        import shutil
-        
         # Create output directory
         if is_best:
             # Include BLEU score in checkpoint name
@@ -550,6 +628,14 @@ class RLTrainer:
             if hasattr(args_to_save, attr):
                 delattr(args_to_save, attr)
         torch.save(args_to_save, os.path.join(checkpoint_dir, 'training_args.bin'))
+        
+        # Save optimizer state
+        optimizer_path = os.path.join(checkpoint_dir, 'optimizer.pt')
+        torch.save(self.optimizer.state_dict(), optimizer_path)
+        
+        # Save scheduler state
+        scheduler_path = os.path.join(checkpoint_dir, 'scheduler.pt')
+        torch.save(self.scheduler.state_dict(), scheduler_path)
         
         # Save tokenizer
         self.tokenizer.save_pretrained(checkpoint_dir)
@@ -615,76 +701,190 @@ class RLTrainer:
         
         return checkpoint_dir
 
-def main():
-    parser = argparse.ArgumentParser()
+def auto_find_latest_checkpoint(output_dir):
+    """
+    Automatically find the latest best checkpoint in output directory
+    Returns: (checkpoint_path, start_epoch) or (None, 0) if not found
+    """
+    if not os.path.exists(output_dir):
+        return None, 0
     
-    # Model arguments
+    # Try to determine the last completed epoch from training.log
+    last_epoch = 0
+    log_path = os.path.join(output_dir, 'training.log')
+    if os.path.exists(log_path):
+        try:
+            with open(log_path, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
+                # Look for "EPOCH X/Y" lines to find the last started epoch
+                for line in reversed(lines):
+                    if 'EPOCH' in line and '/' in line:
+                        # Extract epoch number from "EPOCH 5/15"
+                        match = re.search(r'EPOCH (\d+)/(\d+)', line)
+                        if match:
+                            last_epoch = int(match.group(1))
+                            break
+        except Exception as e:
+            pass
+    
+    # Look for best BLEU checkpoints
+    best_checkpoints = []
+    for item in os.listdir(output_dir):
+        if item.startswith('checkpoint-best-bleu-'):
+            try:
+                bleu_score = float(item.split('-')[-1])
+                checkpoint_path = os.path.join(output_dir, item)
+                best_checkpoints.append((bleu_score, checkpoint_path))
+            except ValueError:
+                continue
+    
+    if best_checkpoints:
+        # Get the best checkpoint (highest BLEU)
+        best_checkpoints.sort(key=lambda x: x[0], reverse=True)
+        _, checkpoint_path = best_checkpoints[0]
+        return checkpoint_path, last_epoch
+    
+    # Look for latest epoch checkpoint
+    epoch_checkpoints = []
+    for item in os.listdir(output_dir):
+        if item.startswith('checkpoint-epoch-'):
+            try:
+                epoch_num = int(item.split('-')[-1])
+                checkpoint_path = os.path.join(output_dir, item)
+                epoch_checkpoints.append((epoch_num, checkpoint_path))
+            except ValueError:
+                continue
+    
+    if epoch_checkpoints:
+        epoch_checkpoints.sort(key=lambda x: x[0], reverse=True)
+        epoch_num, checkpoint_path = epoch_checkpoints[0]
+        return checkpoint_path, epoch_num
+    
+    return None, 0
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='RL-Enhanced GraphCodeBERT Training',
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter
+    )
+    
+    # ==========================================================================
+    # REQUIRED ARGUMENTS
+    # ==========================================================================
+    parser.add_argument("--train_filename", required=True, type=str,
+                       help="Path to training data file")
+    parser.add_argument("--dev_filename", required=True, type=str,
+                       help="Path to validation data file")
+    parser.add_argument("--output_dir", required=True, type=str,
+                       help="Output directory for checkpoints and logs")
+    
+    # ==========================================================================
+    # MODEL ARGUMENTS
+    # ==========================================================================
     parser.add_argument("--model_name_or_path", default="microsoft/graphcodebert-base", type=str)
     parser.add_argument("--config_name", default="microsoft/graphcodebert-base", type=str)
     parser.add_argument("--tokenizer_name", default="microsoft/graphcodebert-base", type=str)
     
-    # Data arguments
-    parser.add_argument("--train_filename", default=None, type=str, required=True)
-    parser.add_argument("--dev_filename", default=None, type=str, required=True)
+    # ==========================================================================
+    # DATA ARGUMENTS
+    # ==========================================================================
     parser.add_argument("--test_filename", default=None, type=str)
-    parser.add_argument("--output_dir", default="./output", type=str, required=True)
-    parser.add_argument("--log_file", default=None, type=str, help="Path to log file")
-    parser.add_argument("--language", default="java", type=str, help="Programming language")
-    
-    # Training arguments
-    parser.add_argument("--do_train", action='store_true')
-    parser.add_argument("--do_eval", action='store_true')
-    parser.add_argument("--do_test", action='store_true')
+    parser.add_argument("--language", default="java", type=str)
     parser.add_argument("--create_small_dataset", action='store_true')
     parser.add_argument("--small_dataset_size", default=1000, type=int)
     
-    # Model parameters
-    parser.add_argument("--max_source_length", default=320, type=int)
-    parser.add_argument("--max_target_length", default=256, type=int)
-    parser.add_argument("--data_flow_length", default=64, type=int)
-    parser.add_argument("--beam_size", default=10, type=int)
+    # ==========================================================================
+    # TRAINING MODE
+    # ==========================================================================
+    parser.add_argument("--do_train", action='store_true')
+    parser.add_argument("--do_eval", action='store_true')
+    parser.add_argument("--do_test", action='store_true')
+    parser.add_argument("--auto_resume", action='store_true', default=True,
+                       help="Automatically resume from latest checkpoint if found")
     
-    # Training parameters
-    parser.add_argument("--train_batch_size", default=8, type=int)
-    parser.add_argument("--eval_batch_size", default=16, type=int)
-    parser.add_argument("--num_workers", default=4, type=int, help="Number of data loading workers (0 = main thread, 4-8 recommended)")
-    parser.add_argument("--learning_rate", default=1e-4, type=float)
-    parser.add_argument("--weight_decay", default=0.01, type=float)
-    parser.add_argument("--adam_epsilon", default=1e-8, type=float)
-    parser.add_argument("--max_grad_norm", default=1.0, type=float)
-    parser.add_argument("--num_train_epochs", default=2, type=int)
-    parser.add_argument("--warmup_steps", default=1000, type=int)
+    # ==========================================================================
+    # HYPERPARAMETERS (from TrainingConfig - can be overridden)
+    # ==========================================================================
+    parser.add_argument("--learning_rate", default=TrainingConfig.LEARNING_RATE, type=float)
+    parser.add_argument("--rl_learning_rate", default=TrainingConfig.RL_LEARNING_RATE, type=float)
+    parser.add_argument("--train_batch_size", default=TrainingConfig.TRAIN_BATCH_SIZE, type=int)
+    parser.add_argument("--eval_batch_size", default=TrainingConfig.EVAL_BATCH_SIZE, type=int)
+    parser.add_argument("--num_train_epochs", default=TrainingConfig.NUM_TRAIN_EPOCHS, type=int)
+    parser.add_argument("--gradient_accumulation_steps", default=TrainingConfig.GRADIENT_ACCUMULATION_STEPS, type=int)
+    parser.add_argument("--max_grad_norm", default=TrainingConfig.MAX_GRAD_NORM, type=float)
+    parser.add_argument("--warmup_steps", default=TrainingConfig.WARMUP_STEPS, type=int)
+    parser.add_argument("--early_stopping_patience", default=TrainingConfig.EARLY_STOPPING_PATIENCE, type=int)
+    parser.add_argument("--seed", default=TrainingConfig.SEED, type=int)
+    parser.add_argument("--num_workers", default=TrainingConfig.NUM_WORKERS, type=int)
+    parser.add_argument("--weight_decay", default=TrainingConfig.WEIGHT_DECAY, type=float)
+    parser.add_argument("--adam_epsilon", default=TrainingConfig.ADAM_EPSILON, type=float)
+    
+    # Model size parameters
+    parser.add_argument("--max_source_length", default=TrainingConfig.MAX_SOURCE_LENGTH, type=int)
+    parser.add_argument("--max_target_length", default=TrainingConfig.MAX_TARGET_LENGTH, type=int)
+    parser.add_argument("--data_flow_length", default=TrainingConfig.DATA_FLOW_LENGTH, type=int)
+    parser.add_argument("--beam_size", default=TrainingConfig.BEAM_SIZE, type=int)
+    
+    # RL parameters
+    parser.add_argument("--use_rl", action='store_true', default=True)
+    parser.add_argument("--use_ppo", action='store_true', default=True)
+    parser.add_argument("--rl_start_epoch", default=TrainingConfig.RL_START_EPOCH, type=int)
+    parser.add_argument("--rl_weight", default=TrainingConfig.RL_WEIGHT, type=float)
+    parser.add_argument("--entropy_weight", default=TrainingConfig.ENTROPY_WEIGHT, type=float)
+    parser.add_argument("--contrastive_weight", default=TrainingConfig.CONTRASTIVE_WEIGHT, type=float)
+    
+    # PPO parameters
+    parser.add_argument("--ppo_clip_ratio", default=TrainingConfig.PPO_CLIP_RATIO, type=float)
+    parser.add_argument("--ppo_value_coef", default=TrainingConfig.PPO_VALUE_COEF, type=float)
+    parser.add_argument("--ppo_entropy_coef", default=TrainingConfig.PPO_ENTROPY_COEF, type=float)
+    parser.add_argument("--ppo_epochs", default=TrainingConfig.PPO_EPOCHS, type=int)
+    parser.add_argument("--gae_lambda", default=TrainingConfig.GAE_LAMBDA, type=float)
+    parser.add_argument("--gamma", default=TrainingConfig.GAMMA, type=float)
+    
+    # Reward weights
+    parser.add_argument("--reward_weight_bleu", default=TrainingConfig.REWARD_WEIGHT_BLEU, type=float)
+    parser.add_argument("--reward_weight_em", default=TrainingConfig.REWARD_WEIGHT_EM, type=float)
+    parser.add_argument("--reward_weight_edit", default=TrainingConfig.REWARD_WEIGHT_EDIT, type=float)
+    parser.add_argument("--reward_weight_anticopy", default=TrainingConfig.REWARD_WEIGHT_ANTICOPY, type=float)
+    
+    # Performance
+    parser.add_argument("--fp16", action='store_true', default=TrainingConfig.FP16)
+    
+    # Other
+    parser.add_argument("--log_file", default=None, type=str)
     parser.add_argument("--save_steps", default=1000, type=int)
     parser.add_argument("--eval_steps", default=1000, type=int)
-    parser.add_argument("--seed", default=42, type=int)
-    parser.add_argument("--early_stopping_patience", default=5, type=int)
-    parser.add_argument("--gradient_accumulation_steps", default=1, type=int, help="Accumulate gradients over N steps")
-    parser.add_argument("--fp16", action='store_true', help="Use mixed precision training (faster on modern GPUs)")
     
-    # RL-specific parameters
-    parser.add_argument("--use_rl", action='store_true', help="Enable RL training")
-    parser.add_argument("--rl_learning_rate", default=1e-5, type=float)
-    parser.add_argument("--rl_weight", default=0.1, type=float)
-    parser.add_argument("--rl_start_epoch", default=2, type=int)
-    parser.add_argument("--entropy_weight", default=0.01, type=float)
-    parser.add_argument("--contrastive_weight", default=0.1, type=float, help="Weight for contrastive learning loss")
-    
-    # PPO-specific parameters
-    parser.add_argument("--use_ppo", action='store_true', default=True, help="Use PPO instead of REINFORCE")
-    parser.add_argument("--ppo_clip_ratio", default=0.2, type=float, help="PPO clip ratio (epsilon)")
-    parser.add_argument("--ppo_value_coef", default=0.5, type=float, help="PPO value function coefficient")
-    parser.add_argument("--ppo_entropy_coef", default=0.01, type=float, help="PPO entropy bonus coefficient")
-    parser.add_argument("--ppo_epochs", default=4, type=int, help="Number of PPO epochs per batch")
-    parser.add_argument("--gae_lambda", default=0.95, type=float, help="GAE lambda for advantage estimation")
-    parser.add_argument("--gamma", default=0.99, type=float, help="Discount factor for returns")
-    
-    # Advanced reward weights (anti-reward-hacking)
-    parser.add_argument("--reward_weight_bleu", default=0.05, type=float, help="Weight for BLEU in reward (reduced)")
-    parser.add_argument("--reward_weight_em", default=0.50, type=float, help="Weight for exact match in reward (increased)")
-    parser.add_argument("--reward_weight_edit", default=0.30, type=float, help="Weight for edit distance in reward (new)")
-    parser.add_argument("--reward_weight_anticopy", default=0.15, type=float, help="Weight for anti-copy penalty in reward (new)")
+    # Manual resume (overrides auto_resume)
+    parser.add_argument("--load_model_path", default=None, type=str,
+                       help="Manually specify checkpoint path (overrides auto_resume)")
+    parser.add_argument("--start_epoch", default=None, type=int,
+                       help="Manually specify start epoch")
     
     args = parser.parse_args()
+    
+    # ==========================================================================
+    # AUTO-RESUME LOGIC
+    # ==========================================================================
+    if args.auto_resume and args.load_model_path is None:
+        checkpoint_path, inferred_epoch = auto_find_latest_checkpoint(args.output_dir)
+        if checkpoint_path:
+            args.load_model_path = checkpoint_path
+            if args.start_epoch is None:
+                # Try to determine epoch from logs or checkpoint
+                # For now, prompt user or use a heuristic
+                args.start_epoch = inferred_epoch
+            logger_temp = logging.getLogger(__name__)
+            print(f"\n{'='*80}")
+            print(f"AUTO-RESUME DETECTED")
+            print(f"{'='*80}")
+            print(f"Found checkpoint: {os.path.basename(checkpoint_path)}")
+            print(f"Resuming from epoch: {args.start_epoch}")
+            print(f"To disable auto-resume, use: --auto_resume=False")
+            print(f"{'='*80}\n")
+    
+    if args.start_epoch is None:
+        args.start_epoch = 0
     
     # Setup logging FIRST - before any other operations
     if args.log_file is None and args.output_dir:
@@ -765,46 +965,102 @@ def main():
     logger.info(f"Training examples: {len(train_dataset)}")
     logger.info(f"Evaluation examples: {len(eval_dataset)}")
     
-    # Load model
+    # Load model (with resume capability)
     logger.info("Loading model...")
-    encoder = RobertaModel.from_pretrained(args.model_name_or_path, config=config)
-    encoder.resize_token_embeddings(len(tokenizer))
     
-    # Create decoder
-    decoder_layer = nn.TransformerDecoderLayer(
-        d_model=config.hidden_size,
-        nhead=config.num_attention_heads,
-        dropout=0.1
-    )
-    decoder = nn.TransformerDecoder(decoder_layer, num_layers=6)
-    
-    # RL configuration with PPO and contrastive learning
-    rl_config = {
-        'use_rl': args.use_rl,
-        'use_ppo': args.use_ppo,
-        'rl_weight': args.rl_weight,
-        'entropy_weight': args.entropy_weight,
-        'contrastive_weight': args.contrastive_weight,
-        'max_buffer_size': 1000
-    }
-    
-    logger.info("RL Configuration:")
-    logger.info(f"  Use RL: {rl_config['use_rl']}")
-    logger.info(f"  Use PPO: {rl_config['use_ppo']}")
-    logger.info(f"  RL Weight: {rl_config['rl_weight']}")
-    logger.info(f"  Contrastive Weight: {rl_config['contrastive_weight']}")
-    
-    model = Seq2Seq(
-        encoder=encoder,
-        decoder=decoder,
-        config=config,
-        beam_size=args.beam_size,
-        max_length=args.max_target_length,
-        sos_id=tokenizer.cls_token_id,
-        eos_id=tokenizer.sep_token_id,
-        pad_id=tokenizer.pad_token_id,
-        rl_config=rl_config
-    )
+    if args.load_model_path:
+        logger.info(f"Resuming from checkpoint: {args.load_model_path}")
+        
+        # Load model state
+        checkpoint_path = os.path.join(args.load_model_path, 'pytorch_model.bin')
+        if not os.path.exists(checkpoint_path):
+            raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+        
+        # Load config and tokenizer from checkpoint
+        checkpoint_config = RobertaConfig.from_pretrained(args.load_model_path)
+        checkpoint_tokenizer = RobertaTokenizer.from_pretrained(args.load_model_path)
+        
+        # Create model with checkpoint config
+        encoder = RobertaModel.from_pretrained(args.model_name_or_path, config=checkpoint_config)
+        encoder.resize_token_embeddings(len(checkpoint_tokenizer))
+        
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=checkpoint_config.hidden_size,
+            nhead=checkpoint_config.num_attention_heads,
+            dropout=0.1
+        )
+        decoder = nn.TransformerDecoder(decoder_layer, num_layers=6)
+        
+        rl_config = {
+            'use_rl': args.use_rl,
+            'use_ppo': args.use_ppo,
+            'rl_weight': args.rl_weight,
+            'entropy_weight': args.entropy_weight,
+            'contrastive_weight': args.contrastive_weight,
+            'max_buffer_size': 1000
+        }
+        
+        model = Seq2Seq(
+            encoder=encoder,
+            decoder=decoder,
+            config=checkpoint_config,
+            beam_size=args.beam_size,
+            max_length=args.max_target_length,
+            sos_id=checkpoint_tokenizer.cls_token_id,
+            eos_id=checkpoint_tokenizer.sep_token_id,
+            pad_id=checkpoint_tokenizer.pad_token_id,
+            rl_config=rl_config
+        )
+        
+        # Load model weights
+        logger.info("Loading model weights from checkpoint...")
+        checkpoint = torch.load(checkpoint_path, map_location='cpu')
+        model.load_state_dict(checkpoint)
+        logger.info("✓ Model weights loaded successfully")
+        
+        config = checkpoint_config
+        tokenizer = checkpoint_tokenizer
+        
+    else:
+        # Fresh training
+        encoder = RobertaModel.from_pretrained(args.model_name_or_path, config=config)
+        encoder.resize_token_embeddings(len(tokenizer))
+        
+        # Create decoder
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=config.hidden_size,
+            nhead=config.num_attention_heads,
+            dropout=0.1
+        )
+        decoder = nn.TransformerDecoder(decoder_layer, num_layers=6)
+        
+        # RL configuration with PPO and contrastive learning
+        rl_config = {
+            'use_rl': args.use_rl,
+            'use_ppo': args.use_ppo,
+            'rl_weight': args.rl_weight,
+            'entropy_weight': args.entropy_weight,
+            'contrastive_weight': args.contrastive_weight,
+            'max_buffer_size': 1000
+        }
+        
+        logger.info("RL Configuration:")
+        logger.info(f"  Use RL: {rl_config['use_rl']}")
+        logger.info(f"  Use PPO: {rl_config['use_ppo']}")
+        logger.info(f"  RL Weight: {rl_config['rl_weight']}")
+        logger.info(f"  Contrastive Weight: {rl_config['contrastive_weight']}")
+        
+        model = Seq2Seq(
+            encoder=encoder,
+            decoder=decoder,
+            config=config,
+            beam_size=args.beam_size,
+            max_length=args.max_target_length,
+            sos_id=tokenizer.cls_token_id,
+            eos_id=tokenizer.sep_token_id,
+            pad_id=tokenizer.pad_token_id,
+            rl_config=rl_config
+        )
     
     model.to(device)
     
@@ -854,6 +1110,35 @@ def main():
         # Create trainer
         trainer = RLTrainer(model, tokenizer, config, args)
         
+        # Resume optimizer and scheduler state if loading from checkpoint
+        start_epoch = args.start_epoch
+        if args.load_model_path:
+            logger.info("Attempting to resume optimizer and scheduler state...")
+            optimizer_path = os.path.join(args.load_model_path, 'optimizer.pt')
+            scheduler_path = os.path.join(args.load_model_path, 'scheduler.pt')
+            
+            if os.path.exists(optimizer_path):
+                try:
+                    optimizer_state = torch.load(optimizer_path, map_location='cpu')
+                    trainer.optimizer.load_state_dict(optimizer_state)
+                    logger.info("✓ Optimizer state loaded successfully")
+                except Exception as e:
+                    logger.warning(f"Could not load optimizer state: {e}")
+            else:
+                logger.warning("Optimizer state not found in checkpoint")
+            
+            if os.path.exists(scheduler_path):
+                try:
+                    scheduler_state = torch.load(scheduler_path, map_location='cpu')
+                    trainer.scheduler.load_state_dict(scheduler_state)
+                    logger.info("✓ Scheduler state loaded successfully")
+                except Exception as e:
+                    logger.warning(f"Could not load scheduler state: {e}")
+            else:
+                logger.warning("Scheduler state not found in checkpoint")
+            
+            logger.info(f"Resuming training from epoch {start_epoch + 1}")
+        
         # Training loop
         global_step = 0
         best_checkpoint = None
@@ -875,11 +1160,13 @@ def main():
         logger.info(f"Early stopping patience: {args.early_stopping_patience}")
         logger.info("="*80)
         
-        for epoch in range(args.num_train_epochs):
+        for epoch in range(start_epoch, args.num_train_epochs):
             epoch_start_time = time.time()
             logger.info("")
             logger.info("="*80)
             logger.info(f"EPOCH {epoch + 1}/{args.num_train_epochs}")
+            if start_epoch > 0:
+                logger.info(f"(Resumed from epoch {start_epoch})")
             logger.info("="*80)
             
             model.train()
