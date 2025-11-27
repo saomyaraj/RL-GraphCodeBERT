@@ -53,10 +53,10 @@ class TrainingConfig:
     # =========================================================================
     # TRAINING PARAMETERS
     # =========================================================================
-    TRAIN_BATCH_SIZE = 64             # Training batch size
-    EVAL_BATCH_SIZE = 64              # Evaluation batch size
+    TRAIN_BATCH_SIZE = 128            # Training batch size (maximized for GPU utilization)
+    EVAL_BATCH_SIZE = 128             # Evaluation batch size
     NUM_TRAIN_EPOCHS = 15             # Total training epochs
-    GRADIENT_ACCUMULATION_STEPS = 4   # Gradient accumulation steps
+    GRADIENT_ACCUMULATION_STEPS = 1   # Gradient accumulation steps (1 = update every step for max GPU utilization)
     MAX_GRAD_NORM = 1.0               # Gradient clipping threshold
     EARLY_STOPPING_PATIENCE = 10      # Early stopping patience
     
@@ -106,7 +106,7 @@ class TrainingConfig:
     # OTHER PARAMETERS
     # =========================================================================
     SEED = 42                         # Random seed
-    NUM_WORKERS = 0                   # DataLoader workers
+    NUM_WORKERS = 0                   # DataLoader workers (0 for Windows - avoids multiprocessing pickle errors)
     WEIGHT_DECAY = 0.01               # Weight decay
     ADAM_EPSILON = 1e-8               # Adam epsilon
     FP16 = True                       # Mixed precision training

@@ -5,7 +5,7 @@
 param(
     [string]$Dataset = "small",
     [int]$Epochs = 15,
-    [int]$BatchSize = 64
+    [int]$BatchSize = 128
 )
 
 Write-Host "=== GraphCodeBERT RL Training ===" -ForegroundColor Cyan

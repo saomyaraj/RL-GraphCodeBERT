@@ -398,14 +398,11 @@ def create_data_loader(dataset, args, mode='train'):
     # Use multiple workers for parallel data loading (CPU preprocessing)
     num_workers = getattr(args, 'num_workers', 4)
     
-    # Windows fix: Use 0 workers to avoid pickle issues with Trainer object
+    # Windows fix: Force num_workers=0 to avoid multiprocessing pickle errors with tree-sitter
     if platform.system() == 'Windows':
-        # CRITICAL FIX: Set to 0 on Windows to avoid multiprocessing pickle errors
-        # The error occurs because the DataLoader tries to pickle objects that contain
-        # the Trainer, which has lambda functions and other unpicklable attributes
         num_workers = 0
         logger.info(f"Windows detected: Using num_workers={num_workers} (main thread only) for {mode} dataloader")
-        logger.info("This avoids pickle errors with multiprocessing on Windows")
+        logger.info("Single-threaded mode to avoid pickle errors. Compensated with larger batch size.")
     
     data_loader = torch.utils.data.DataLoader(
         dataset,
@@ -414,7 +411,7 @@ def create_data_loader(dataset, args, mode='train'):
         num_workers=num_workers,
         pin_memory=True,
         persistent_workers=True if num_workers > 0 else False,  # Keep workers alive between epochs
-        prefetch_factor=2 if num_workers > 0 else None,  # Prefetch 2 batches per worker
+        prefetch_factor=4 if num_workers > 0 else None,  # Prefetch 4 batches per worker (increased for GPU utilization)
         worker_init_fn=_worker_init_fn if num_workers > 0 else None  # Initialize parsers in each worker
     )
     
